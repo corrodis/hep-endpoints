@@ -663,3 +663,21 @@ def test_server_actions_are_logged(tmp_path, caplog, watchers):
                  "'hepep' (cpu)", "stopping server 'hepep': idle, linger of 0 s over",
                  "no capacity: 2g.20gb did not start", "job g launched in server 'hepep' (1g.10gb)"):
         assert line in text, (line, text)
+
+
+def test_a_job_of_another_size_waits_for_the_running_one(tmp_path, watchers):
+    """A 1g.10gb job submitted while a 2g.20gb job runs waits as queued; the running job is not disturbed, and the
+    server is replaced only once it has ended."""
+    hub = FakeHub(available=("1g.10gb", "2g.20gb"), run=False)
+    ep, clock = make(tmp_path, hub, linger_s=600, server_name="hepep")
+    ep.submit("big", "sleep 100\n", Resources(gpus=1, gpu_type="2g.20gb", minutes=5))
+    (ep._dir("big") / "job.pid").write_text("1")
+    clock.t += 1
+    ep.submit("small", "true\n", Resources(gpus=1, gpu_type="1g.10gb", minutes=5))
+    st = ep.status("small")
+    assert st.queued and st.message.startswith("queued (0 ahead)")
+    assert ep.status("big").state == "working" and hub.starts == ["2g.20gb"] and hub.stops == 0
+    (ep._dir("big") / "job.done").write_text("exit=0\n")
+    assert ep.status("big").state == "completed"                     # this call also launches "small"
+    assert hub.starts == ["2g.20gb", "1g.10gb"] and hub.stops == 1
+    assert ep.state.get("small").resources["slice"] == "1g.10gb" and not ep.status("small").queued
