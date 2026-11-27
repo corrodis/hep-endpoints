@@ -557,3 +557,18 @@ def test_v2_status_objects_link_to_themselves_and_storage_is_described(svc):
     assert v2(svc, "GET", "storage/access-endpoints/eaf-storage").json() == []
     assert v2(svc, "GET", "storage/locations/eaf-cpu").status_code == 404
     assert svc.http.get("/api/v2/openapi.json").json()["info"]["title"].endswith("(IRI v2)")
+
+
+def test_v2_names_types_and_compression_with_urns(svc):
+    kinds = {r["id"]: r["resource_type"] for r in svc.http.get("/api/v2/status/resources").json()}
+    assert kinds["eaf-cpu"] == "urn:doe-iri:resource:compute" and kinds["eaf-storage"] == "urn:doe-iri:resource:storage"
+    only = svc.http.get("/api/v2/status/resources", params={"resource_type": "urn:doe-iri:resource:storage"}).json()
+    assert [r["id"] for r in only] == ["eaf-storage"]
+    assert [r["id"] for r in v2(svc, "GET", "compute/resources").json()][0] == "eaf-cpu"
+    (svc.work / "d").mkdir()
+    (svc.work / "d" / "x").write_text("x")
+    v2_output(svc, v2(svc, "POST", "filesystem/compress/eaf-storage", json={
+        "path": str(svc.work / "d"), "target_path": str(svc.work / "d.tar.xz"), "compression": "urn:doe-iri:compression:xz"}))
+    import tarfile
+    with tarfile.open(svc.work / "d.tar.xz") as tar:
+        assert "d/x" in tar.getnames()

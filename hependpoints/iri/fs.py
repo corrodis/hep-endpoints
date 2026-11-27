@@ -207,9 +207,10 @@ class Files:
         return self._entry(t)
 
     def symlink(self, path: str, link_path: str) -> dict:
-        """A new link at link_path to path; both inside the roots."""
+        """A new link at link_path to path; both inside the roots. The link is relative, so that the directory can be
+        moved, packed and unpacked (extract refuses absolute links)."""
         target, link = self.resolve(path), self.place(link_path)
-        link.symlink_to(target)
+        link.symlink_to(os.path.relpath(target, link.parent))
         return self._entry(link)
 
     COMPRESSION = {"none": "", "gzip": "gz", "bzip2": "bz2", "xz": "xz"}

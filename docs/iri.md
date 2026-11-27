@@ -35,7 +35,12 @@ v2 specification yet). It is the same service, sharing jobs and tasks, with thes
 - `account/whoami` gives the user name;
 - `storage/locations/eaf-storage` describes the roots as the user's `project` space; `storage/access-endpoints` is
   empty (no Globus, XRootD or S3 endpoint);
+- resource types and compressions are URNs (`urn:doe-iri:resource:compute`, `urn:doe-iri:compression:gzip`);
 - facility, sites and resources carry `_links` to themselves.
+
+`tests/test_iri_clients.py` runs the doe-iri clients against the service: `amsc-iri` (v1) and `amsc-iri-v2`, whose
+strict models read every answer, and the AmSC toolkit (`amscrot`), which runs a job through discovery, plan, submit,
+wait and output fetch. They are not dependencies; the test is skipped where they are not installed.
 
 ## EAF resources
 

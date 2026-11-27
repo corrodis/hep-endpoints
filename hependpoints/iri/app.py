@@ -94,6 +94,14 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
         def base(request: Request) -> str:
             return f"{request.url.scheme}://{request.url.netloc}/api/{version}"
 
+        def kind_of(word: str) -> str:
+            """v1 names a resource type with a word (compute), v2 with a URN (urn:doe-iri:resource:compute)."""
+            return f"urn:doe-iri:resource:{word}" if v2 else word
+
+        def compression(body: dict) -> str:
+            """v1 names it (gzip), v2 with a URN (urn:doe-iri:compression:gzip); either is taken."""
+            return (body.get("compression") or "gzip").rsplit(":", 1)[-1]
+
         def linked(obj: dict) -> dict:
             """v2 objects carry HAL links (_links), at least to themselves."""
             if v2:
@@ -110,7 +118,8 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
             rows.append((storage.id, "storage", storage.description + ": " + ", ".join(map(str, files.roots)),
                          "up" if all(p.is_dir() for p in files.roots) else "down", "filesystem", storage.group))
             return [linked({"id": rid, "name": rid, "description": desc, "last_modified": started, "group": group,
-                            "current_status": status, "resource_type": rtype, "supported_endpoints": [endpoint],
+                            "current_status": status, "resource_type": kind_of(rtype),
+                            "supported_endpoints": [endpoint],
                             "self_uri": f"{b}/status/resources/{rid}", "site_uri": f"{b}/facility/sites/local",
                             "capability_uris": []}) for rid, rtype, desc, status, endpoint, group in rows]
 
@@ -161,7 +170,8 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
         @app.get(f"{PREFIX}/status/resources")
         def status_resources(request: Request, name: Optional[str] = None, resource_type: Optional[str] = None):
             return [r for r in resources(request)
-                    if (name is None or r["name"] == name) and (resource_type is None or r["resource_type"] == resource_type)]
+                    if (name is None or r["name"] == name)
+                    and (resource_type is None or resource_type in (r["resource_type"], r["resource_type"].rsplit(":", 1)[-1]))]
 
         @app.get(f"{PREFIX}/status/resources/{{resource_id}}")
         def status_resource(request: Request, resource_id: str):
@@ -172,11 +182,11 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
 
         @app.get(f"{PREFIX}/compute/resources")
         def compute_resources(request: Request):
-            return [r for r in resources(request) if r["resource_type"] == "compute"]
+            return [r for r in resources(request) if r["resource_type"] == kind_of("compute")]
 
         @app.api_route(f"{PREFIX}/filesystem/resources", methods=["POST" if v2 else "GET"])
         def filesystem_resources(request: Request):
-            return [r for r in resources(request) if r["resource_type"] == "storage"]
+            return [r for r in resources(request) if r["resource_type"] == kind_of("storage")]
 
         def project(request: Request) -> dict:
             return {"id": cfg.project, "name": cfg.project, "description": f"The {cfg.project} project",
@@ -431,13 +441,13 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
             src, dst = source(body), need(body, "target_path")
             return task(request, resource_id, "compress", {"path": src, "target_path": dst},
                         lambda: files.compress(src, dst, body.get("match_pattern"), bool(body.get("dereference", False)),
-                                               body.get("compression") or "gzip"), 201)
+                                               compression(body)), 201)
 
         @app.post(f"{PREFIX}/filesystem/extract/{{resource_id}}", dependencies=auth)
         def fs_extract(request: Request, resource_id: str, body: dict = Body(...)):
             src, dst = source(body), need(body, "target_path")
             return task(request, resource_id, "extract", {"path": src, "target_path": dst},
-                        lambda: files.extract(src, dst, body.get("compression") or "gzip"), 201)
+                        lambda: files.extract(src, dst, compression(body)), 201)
 
         def fs_missing(command: str, resource_id: str):
             if command in ("ls", "view", "head", "tail", "stat", "mkdir", "upload", "download", "checksum", "file", "rm",
