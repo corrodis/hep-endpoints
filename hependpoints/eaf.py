@@ -1,14 +1,17 @@
-"""Fermilab EAF (Elastic Analysis Facility): an endpoint that runs jobs in the user's JupyterHub server on an A100 MIG
-slice, driven from an FNAL interactive host with a hub API token.
+"""Fermilab EAF (Elastic Analysis Facility): an endpoint that runs jobs in the user's JupyterHub server, a CPU server or
+one on an A100 MIG slice, driven from an FNAL interactive host with a hub API token.
 
-EAF has no batch queue and no ssh: one server per user, holding one MIG slice (1g.10gb, 2g.20gb or 4g.40gb). A job is
+EAF has no batch queue and no ssh: one server per user, either a CPU server or one holding one MIG slice (1g.10gb,
+2g.20gb or 4g.40gb). A job is
 a script started detached in a server terminal (websocket); it reads its inputs in place from FNAL storage and writes
 ``<workdir>/<handle>/{job.sh, job.log, job.pid, job.done, out/}`` on storage that EAF and the controlling host both
 mount (under ``shared_prefix``), which that host reads directly: no transfer. The adapter
 
-* starts the server when none runs, trying slices in ``slices`` order (largest first by default; a slice that does not
-  become ready within ``start_timeout_s`` counts as unavailable and its spawn is cancelled), and reports "no capacity"
-  when none starts;
+* starts the server when none runs: a CPU server (``cpu_profile``, ``cpu_image``) for a job that asks for no GPU, else a
+  GPU server, trying slices in ``slices`` order (largest first by default; a slice that does not become ready within
+  ``start_timeout_s`` counts as unavailable and its spawn is cancelled); reports "no capacity" when none starts;
+* runs a job in the server that is already up when it can: a CPU job runs on any server, a GPU job needs a GPU server.
+  A CPU server is replaced by a GPU server for a GPU job only when the endpoint started it (see ``take_over``);
 * runs one job at a time (one slice per user) and queues the rest: a submit while a job runs is recorded as queued
   (state ``working``, message "queued") and launched, oldest first, by the next ``status`` call that finds the slice
   free, so the points of a batch run back to back on one slice;
@@ -39,6 +42,8 @@ Configuration (arguments, else the environment):
   state_dir       $HEPEP_STATE_DIR/<name>    local job records (default ~/.hependpoints/eaf)
   environment     JobEnvironment             variable prefix, preamble, and the ``runtime`` hook (``runtime()``)
   profile, image  the hub spawner profile and the GPU image pattern (FNAL EAF defaults below)
+  cpu_profile     $HEPEP_EAF_CPU_PROFILE     spawner profile of a CPU server (FNAL EAF default below)
+  cpu_image       $HEPEP_EAF_CPU_IMAGE       image of a CPU server (default: the hub's generic AL9 image)
 
 A missing required setting raises hependpoints.site.SiteConfigError naming it. ``hub_client`` is injectable for
 tests (see FakeHub in the tests). Subclasses may read other variable names by overriding the *_VARS attributes, and
@@ -61,6 +66,8 @@ from .environment import DEFAULT as DEFAULT_ENVIRONMENT, JobEnvironment
 
 PROFILE = "fife-sl7-unpriv-gpu-a100"
 IMAGE = "fife-al9-unpriv-htcondor-gpu-a100-{gb}gb"
+CPU_PROFILE = "fife-sl7-unpriv-interactive-htcondor"
+CPU_IMAGE = "AL9-pixi"
 SLICE_GB = {"4g.40gb": 40, "2g.20gb": 20, "1g.10gb": 10}
 HUB = "https://analytics-hub.fnal.gov"
 
@@ -131,6 +138,16 @@ def slice_of(options: Optional[dict]) -> str:
     return ""
 
 
+def kind_of(server: Optional[dict]) -> str:
+    """"gpu" or "cpu": the kind of a server, from the options it was started with (by this endpoint or at the hub's
+    form). A server whose options say nothing of a GPU counts as a CPU server."""
+    opts = (server or {}).get("user_options") or {}
+    if slice_of(opts) or "gpu" in str(opts.get("profile", "")) or any(
+            str(k).endswith("imagegpu") and v for k, v in opts.items()):
+        return "gpu"
+    return "cpu"
+
+
 class EAFEndpoint:
     WORKDIR_VARS = ("HEPEP_EAF_WORKDIR",)
     SHARED_PREFIX_VARS = ("HEPEP_EAF_SHARED_PREFIX",)
@@ -138,6 +155,8 @@ class EAFEndpoint:
     LINGER_VARS = ("HEPEP_EAF_LINGER_S", "EAF_LINGER_S")
     MAX_AGE_VARS = ("HEPEP_EAF_MAX_AGE_S", "EAF_MAX_AGE_S")
     TAKE_OVER_VARS = ("HEPEP_EAF_TAKE_OVER",)
+    CPU_PROFILE_VARS = ("HEPEP_EAF_CPU_PROFILE",)
+    CPU_IMAGE_VARS = ("HEPEP_EAF_CPU_IMAGE",)
     CONFIG_HINT = site.DEFAULT_HINT
     WATCHER_MODULE = "hependpoints.eaf"
 
@@ -148,7 +167,8 @@ class EAFEndpoint:
                  linger_s: Optional[float] = None, max_age_s: Optional[float] = None,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  name: str = "eaf", environment: Optional[JobEnvironment] = None, profile: str = PROFILE,
-                 image: str = IMAGE, take_over: Optional[bool] = None, **_ignored):
+                 image: str = IMAGE, take_over: Optional[bool] = None, cpu_profile: Optional[str] = None,
+                 cpu_image: Optional[str] = None, **_ignored):
         self.name = name
         self.workdir = (workdir or site.require(*self.WORKDIR_VARS, hint=self.CONFIG_HINT)).rstrip("/")
         self.shared_prefix = shared_prefix or site.require(*self.SHARED_PREFIX_VARS, hint=self.CONFIG_HINT)
@@ -159,6 +179,8 @@ class EAFEndpoint:
             raise EndpointError(f"eaf: unknown slices {bad}; choose from {list(SLICE_GB)}")
         self.slices = tuple(slices)
         self.profile, self.image = profile, image
+        self.cpu_profile = cpu_profile or self._first(self.CPU_PROFILE_VARS) or CPU_PROFILE
+        self.cpu_image = cpu_image or self._first(self.CPU_IMAGE_VARS) or CPU_IMAGE
         self.env = environment or DEFAULT_ENVIRONMENT
         self.state = StateDir(Path(state_dir).expanduser() if state_dir is not None else site.state_dir(name))
         self.hub = hub_client or HubClient(hub or site.setting("HEPEP_EAF_HUB", HUB),
@@ -216,39 +238,66 @@ class EAFEndpoint:
             return False
 
     def _ready_server(self, resources: Resources) -> dict:
-        """The running server, or start one: slices in order."""
+        """A server that can run the job: the running one if it fits (any server for a CPU job, a GPU server for a GPU
+        job), else a new one. A CPU server in the way of a GPU job is stopped first only if it is ours."""
+        want = "gpu" if resources.gpus else "cpu"
         s = self.hub.server()
-        if s and s.get("ready"):
-            return s
         if s and s.get("pending") == "spawn":         # started by someone else just now: wait for it
             t0 = self.clock()
             while self.clock() - t0 < self.start_timeout_s:
                 self.sleep(self.poll_s)
                 s = self.hub.server()
                 if s and s.get("ready"):
-                    return s
+                    break
                 if not (s and s.get("pending")):
                     break
         s = self.hub.server()
         if s and s.get("ready"):
-            return s
+            if want == "cpu" or kind_of(s) == "gpu":
+                return s
+            if not self.owns(s):
+                raise EndpointError("eaf: a CPU server that this endpoint did not start is running, and a GPU job needs "
+                                    "a GPU server: stop it at the hub (or set HEPEP_EAF_TAKE_OVER=1)")
+            self.hub.stop()                             # our CPU server, idle: replaced by a GPU server
+            self._owned_file.unlink(missing_ok=True)
+            s = self._wait_gone()
         if s and s.get("pending"):
             raise EndpointError("eaf: a server is starting or stopping; retry shortly")
+        if want == "cpu":
+            return self._start({"profile": self.cpu_profile, "imagecpu": self.cpu_image}, "the CPU server")
         tried = []
         for sl in self.slices:
-            self.hub.start({"profile": self.profile, "imagegpu": self.image.format(gb=SLICE_GB[sl])})
-            t0 = self.clock()
-            while self.clock() - t0 < self.start_timeout_s:
-                s = self.hub.server()
-                if s and s.get("ready"):
-                    self._mark_ours(s)
-                    return s
-                self.sleep(self.poll_s)
-            tried.append(sl)
-            self.hub.stop()                     # cancel the spawn that did not get a slice
-            self.sleep(self.poll_s)
+            try:
+                return self._start({"profile": self.profile, "imagegpu": self.image.format(gb=SLICE_GB[sl])}, sl)
+            except EndpointError:
+                tried.append(sl)
         raise EndpointError(f"eaf: no capacity: no slice of {tried or list(self.slices)} started within "
                             f"{self.start_timeout_s:.0f} s")
+
+    def _start(self, options: dict, what: str) -> dict:
+        """Start a server with these options and wait for it; on a timeout cancel the spawn and raise."""
+        self.hub.start(options)
+        t0 = self.clock()
+        while self.clock() - t0 < self.start_timeout_s:
+            s = self.hub.server()
+            if s and s.get("ready"):
+                self._mark_ours(s)
+                return s
+            self.sleep(self.poll_s)
+        self.hub.stop()                                 # cancel the spawn that did not get its resources
+        self.sleep(self.poll_s)
+        raise EndpointError(f"eaf: no capacity: {what} did not start within {self.start_timeout_s:.0f} s")
+
+    def _wait_gone(self) -> Optional[dict]:
+        """Wait until the stopped server is gone; EndpointError if it is still there after start_timeout_s."""
+        t0 = self.clock()
+        while True:
+            s = self.hub.server()
+            if not s:
+                return None
+            if self.clock() - t0 >= self.start_timeout_s:
+                raise EndpointError("eaf: the previous server did not stop in time; retry shortly")
+            self.sleep(self.poll_s)
 
     def _records(self) -> List[JobRecord]:
         return [JobRecord(**json.loads(p.read_text())) for p in sorted(self.state.root.glob("*.json"))]
@@ -287,7 +336,8 @@ class EAFEndpoint:
 
     def header(self, d: Path) -> str:
         return (f"#!/bin/bash\nexport {self.env.job_dir_var}={shlex.quote(str(d))} "
-                f"{self.env.out_var}={shlex.quote(str(d / 'out'))}\numask 077\nnvidia-smi -L\n")
+                f"{self.env.out_var}={shlex.quote(str(d / 'out'))}\numask 077\n"
+                "command -v nvidia-smi >/dev/null && nvidia-smi -L\n")
 
     # -- interface -----------------------------------------------------------------------------------------------
     def _lock(self):
@@ -346,7 +396,7 @@ class EAFEndpoint:
                 raise EndpointError(f"eaf: the server ({age / 60:.0f} min old) would reach its lifetime "
                                     f"{self.max_age_s / 60:.0f} min before a {res.minutes} min job ends; retry after it stops")
         self.hub.send(self.launch_line(Path(rec.remote_dir), res))
-        rec.resources.update(slice=slice_of(s.get("user_options")), launched_at=self.clock())
+        rec.resources.update(slice=slice_of(s.get("user_options")), server=kind_of(s), launched_at=self.clock())
         self.state.put(rec)
 
     def _advance(self) -> None:
@@ -376,7 +426,8 @@ class EAFEndpoint:
         """State of a launched job from its files and the server (no queue handling, no side effects but caching)."""
         if rec.final:
             return JobStatus(**rec.final)
-        slice_, t0 = rec.resources.get("slice", ""), rec.resources.get("launched_at", rec.submitted_at)
+        slice_ = rec.resources.get("slice") or rec.resources.get("server", "")
+        t0 = rec.resources.get("launched_at", rec.submitted_at)
         h = rec.handle
         done = self._read(h, "job.done")
         if done is not None:

@@ -16,16 +16,17 @@ class FakeHub:
     """Server life cycle in memory; `send` runs the typed line in a local bash, as the EAF terminal would.
     available: slices that start; others never become ready."""
 
-    def __init__(self, available=("2g.20gb",), run=True):
-        self.available, self.run = set(available), run
+    def __init__(self, available=("2g.20gb",), run=True, cpu=True):
+        self.available, self.run, self.cpu = set(available), run, cpu
         self.srv, self.starts, self.stops, self.sent, self.pings = None, [], 0, [], 0
 
     def server(self):
         return self.srv
 
     def start(self, options):
-        self.starts.append(slice_of(options))
-        ok = slice_of(options) in self.available
+        kind = "cpu" if "imagecpu" in options else slice_of(options)
+        self.starts.append(kind)
+        ok = self.cpu if kind == "cpu" else kind in self.available
         self.srv = {"ready": ok, "pending": None if ok else "spawn", "url": "/user/u/", "user_options": options,
                     "started": f"2026-01-01T00:00:{len(self.starts):02d}Z"}
 
@@ -102,13 +103,13 @@ def wait_done(ep, h, timeout=20):
 def test_slice_fallback_and_no_capacity(tmp_path):
     hub = FakeHub(available=("1g.10gb",), run=False)
     ep, _ = make(tmp_path, hub)
-    ep.submit("p1", "true\n", Resources(minutes=5))
+    ep.submit("p1", "true\n", Resources(gpus=1, minutes=5))
     assert hub.starts == ["4g.40gb", "2g.20gb", "1g.10gb"] and hub.stops == 2      # the two stuck spawns cancelled
     assert ep.state.get("p1").resources["slice"] == "1g.10gb"
     hub2 = FakeHub(available=(), run=False)
     ep2, _ = make(tmp_path / "b", hub2)
     with pytest.raises(EndpointError, match="no capacity"):
-        ep2.submit("p2", "true\n", Resources(minutes=5))
+        ep2.submit("p2", "true\n", Resources(gpus=1, minutes=5))
 
 
 @needs_setsid
@@ -370,11 +371,11 @@ def test_only_the_server_the_endpoint_started_is_its_own(tmp_path, watchers):
     hub = FakeHub(run=False)
     ep, clock = make(tmp_path, hub, linger_s=0)
     ep.submit("a", "true\n", Resources(minutes=5))
-    assert ep.owns(hub.srv) and hub.starts == ["4g.40gb", "2g.20gb"]
+    assert ep.owns(hub.srv) and hub.starts == ["cpu"]
     by_hand(hub, "2026-02-02T00:00:00Z")                 # the user stopped it and started their own
     assert not ep.owns(hub.srv)
     (ep._dir("a") / "job.pid").write_text("1"); (ep._dir("a") / "job.done").write_text("exit=0\n")
-    assert ep.status("a").state == "completed" and hub.srv is not None and hub.stops == 1   # 1: the 40gb spawn
+    assert ep.status("a").state == "completed" and hub.srv is not None and hub.stops == 0
     assert not ep.owns({"ready": True})                   # no start time reported: not ours
 
 
@@ -386,3 +387,65 @@ def test_take_over_stops_any_server(tmp_path, monkeypatch, watchers):
     assert ep.take_over and ep.owns(hub.srv)
     assert ep.stop_idle() and hub.srv is None
     assert not make(tmp_path / "b", FakeHub(), take_over=False)[0].take_over
+
+
+def test_a_cpu_job_starts_a_cpu_server(tmp_path, monkeypatch):
+    hub = FakeHub(run=False)
+    ep, _ = make(tmp_path, hub)
+    ep.submit("c", "true\n", Resources(minutes=5))
+    assert hub.starts == ["cpu"] and ep.owns(hub.srv)
+    assert hub.srv["user_options"] == {"profile": "fife-sl7-unpriv-interactive-htcondor", "imagecpu": "AL9-pixi"}
+    assert ep.state.get("c").resources["server"] == "cpu" and ep.status("c").site_state == "cpu"
+    assert "command -v nvidia-smi >/dev/null && nvidia-smi -L" in (ep._dir("c") / "job.sh").read_text()
+    monkeypatch.setenv("HEPEP_EAF_CPU_PROFILE", "p-cpu")
+    monkeypatch.setenv("HEPEP_EAF_CPU_IMAGE", "img-cpu")
+    ep2, _ = make(tmp_path / "b", FakeHub())
+    assert (ep2.cpu_profile, ep2.cpu_image) == ("p-cpu", "img-cpu")
+    assert make(tmp_path / "c", FakeHub(), cpu_image="x")[0].cpu_image == "x"
+
+
+def test_a_cpu_server_that_does_not_start_is_no_capacity(tmp_path):
+    hub = FakeHub(run=False, cpu=False)
+    ep, _ = make(tmp_path, hub)
+    with pytest.raises(EndpointError, match="no capacity: the CPU server"):
+        ep.submit("c", "true\n", Resources(minutes=5))
+    assert hub.stops == 1 and hub.srv is None and ep.state.get("c") is None        # spawn cancelled, nothing kept
+
+
+def test_a_gpu_job_replaces_our_idle_cpu_server(tmp_path, watchers):
+    hub = FakeHub(run=False)
+    ep, clock = make(tmp_path, hub, linger_s=600)
+    ep.submit("c", "true\n", Resources(minutes=5))
+    (ep._dir("c") / "job.pid").write_text("1"); (ep._dir("c") / "job.done").write_text("exit=0\n")
+    assert ep.status("c").state == "completed" and hub.srv is not None             # lingering CPU server
+    ep.submit("g", "true\n", Resources(gpus=1, minutes=5))
+    assert hub.starts == ["cpu", "4g.40gb", "2g.20gb"] and hub.stops == 2           # CPU stopped, 40gb not free
+    assert ep.state.get("g").resources["slice"] == "2g.20gb" and ep.owns(hub.srv)
+
+
+def test_a_cpu_server_started_by_hand_refuses_a_gpu_job(tmp_path):
+    hub = FakeHub(run=False)
+    hub.srv = {"ready": True, "pending": None, "url": "/user/u/", "started": "by-hand",
+               "user_options": {"profile": "some-cpu-profile", "imagecpu": "x"}}
+    ep, _ = make(tmp_path, hub)
+    with pytest.raises(EndpointError, match="did not start"):
+        ep.submit("g", "true\n", Resources(gpus=1, minutes=5))
+    assert hub.stops == 0 and hub.srv["started"] == "by-hand"
+    ep.submit("c", "true\n", Resources(minutes=5))                                 # a CPU job runs in it
+    assert hub.starts == [] and ep.state.get("c").resources["server"] == "cpu"
+
+
+def test_a_cpu_job_runs_on_a_gpu_server_that_is_up(tmp_path):
+    hub = FakeHub(run=False)
+    by_hand(hub)
+    ep, _ = make(tmp_path, hub)
+    ep.submit("c", "true\n", Resources(minutes=5))
+    assert hub.starts == [] and ep.state.get("c").resources["server"] == "gpu"
+
+
+def test_kind_of():
+    from hependpoints.eaf import kind_of
+    assert kind_of({"user_options": {"profile": "fife-sl7-unpriv-gpu-a100", "imagegpu": "x-10gb"}}) == "gpu"
+    assert kind_of({"user_options": {"imagegpu": "something-40gb"}}) == "gpu"
+    assert kind_of({"user_options": {"profile": "fife-sl7-unpriv-interactive-htcondor", "imagecpu": "AL9"}}) == "cpu"
+    assert kind_of({"user_options": {}}) == "cpu" and kind_of(None) == "cpu"

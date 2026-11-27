@@ -8,7 +8,7 @@ Experiment-neutral adapters for running batch jobs on HEP compute endpoints from
 | Endpoint | Module | Where it runs jobs |
 |---|---|---|
 | `slurm_ssh` | `hependpoints.slurm_ssh` | any Slurm cluster reachable with `ssh <host>` (key or Kerberos) |
-| `eaf` | `hependpoints.eaf` | Fermilab EAF: the user's JupyterHub server on an A100 MIG slice, driven with a hub token |
+| `eaf` | `hependpoints.eaf` | Fermilab EAF: the user's JupyterHub server (CPU, or an A100 MIG slice), driven with a hub token |
 | `jobsub` | `hependpoints.jobsub` | the FNAL grid through jobsub_lite, from a host that has the `jobsub_*` commands |
 
 The package is standard-library only (the EAF terminal needs the optional `websocket-client`, extra `eaf`). It holds
@@ -102,12 +102,15 @@ dependency lines are part of the job file, so they are part of the request's ide
 | `hub` | `HEPEP_EAF_HUB` | default `https://analytics-hub.fnal.gov` |
 | `linger_s` | `HEPEP_EAF_LINGER_S` (or `EAF_LINGER_S`) | idle time before the server is stopped (default 120 s) |
 | `max_age_s` | `HEPEP_EAF_MAX_AGE_S` (or `EAF_MAX_AGE_S`) | server lifetime, if the hub enforces one |
+| `cpu_profile` | `HEPEP_EAF_CPU_PROFILE` | spawner profile of a CPU server (default: the hub's FIFE CPU profile) |
+| `cpu_image` | `HEPEP_EAF_CPU_IMAGE` | image of a CPU server (default `AL9-pixi`) |
 | `take_over` | `HEPEP_EAF_TAKE_OVER` | `1`: also stop servers this endpoint did not start (default off) |
 
-One job runs at a time on the user's single slice; later submits queue and launch on later `status` calls. When a
-`status` call (or `after_results`) sees the last job end, the server is stopped once `linger_s` has passed: at once
-if it already has, otherwise by a detached `stop-idle --wait` watcher, so a caller that stops polling does not leave
-the slice running.
+A job that asks for no GPU (`gpus=0`) runs on a CPU server, a GPU job on a MIG slice; a CPU job also runs on a GPU
+server that is already up. One job runs at a time on the user's single server; later submits queue and launch on
+later `status` calls. When a `status` call (or `after_results`) sees the last job end, the server is stopped once
+`linger_s` has passed: at once if it already has, otherwise by a detached `stop-idle --wait` watcher, so a caller
+that stops polling does not leave the server running.
 Only a server the endpoint started itself is ever stopped: a server the user started by hand (notebooks open) is
 used for jobs but left running. `python -m hependpoints.eaf {server,jobs,stop-idle}` inspects or stops the server;
 `stop-idle --force` stops it whoever started it.

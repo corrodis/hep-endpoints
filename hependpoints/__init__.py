@@ -6,7 +6,7 @@ same name twice with the same script and resources returns the same job (idempot
 resources it is refused.
 
     slurm_ssh   Slurm over SSH (any Slurm site reachable by ``ssh <host>`` with a key)
-    eaf         Fermilab EAF: the user's JupyterHub server on an A100 MIG slice, driven with a hub token
+    eaf         Fermilab EAF: the user's JupyterHub server (CPU, or an A100 MIG slice), driven with a hub token
     jobsub      FNAL grid through jobsub_lite, from a host that has the jobsub commands (locally or over ssh)
 
 Experiment packages plug in their job environment with :class:`hependpoints.environment.JobEnvironment` and register
