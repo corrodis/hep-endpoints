@@ -362,3 +362,9 @@ def test_batch_attributes_that_mean_nothing_here_are_noted_not_refused(svc):
     assert "'proj'" in notes[1] and "qos" in notes[2]
     status = svc.run(job["id"])
     assert status["state"] == "completed" and status["meta_data"]["ignored"] == notes
+
+
+def test_job_records_are_private(svc):
+    svc.post("compute/job/eaf-cpu", json=spec(script(svc, "run.sh", "true\n")))
+    for d in (svc.cfg.jobs_dir, svc.state / "eaf"):
+        assert d.stat().st_mode & 0o077 == 0, d

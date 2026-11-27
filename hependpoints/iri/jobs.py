@@ -136,6 +136,7 @@ class JobStore:
         self.poll_s, self.clock = poll_s, clock
         self.dir = Path(jobs_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.dir, 0o700)                   # job descriptions hold environments: the user's alone
         self._lock = threading.Lock()
         self.wake = threading.Event()
         self._stop = threading.Event()

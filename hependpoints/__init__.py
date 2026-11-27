@@ -86,11 +86,13 @@ def spec_sha(script: str, resources: Resources) -> str:
 
 
 class StateDir:
-    """Local job records, one JSON per handle, written atomically."""
+    """Local job records, one JSON per handle, written atomically. The directory is the user's alone (0700): records
+    hold job scripts and environments, and shared data areas are often readable by a whole group."""
 
     def __init__(self, root: Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.root, 0o700)
 
     def _path(self, handle: str) -> Path:
         if not handle or "/" in handle or handle.startswith("."):
