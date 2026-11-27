@@ -414,17 +414,22 @@ class EAFEndpoint:
         """The line typed into a server terminal: one detached process group (setsid), its leader's pid in job.pid
         for cancel, a watchdog for the wall time, and the exit code in job.done (143 on TERM, with a marker telling
         a cancel from a timeout). With `contain`, the job script runs in its container, which sees d/box."""
-        q = {k: shlex.quote(str(d / k)) for k in ("job.sh", "job.log", "job.pid", "job.done", "timedout", "job.alive")}
+        q = {k: shlex.quote(str(d / k)) for k in ("job.sh", "job.log", "job.pid", "job.done", "timedout", "job.alive",
+                                                    "cancelled")}
+        # job.done is written whole (a temporary file renamed), so a reader never sees it half written; a cancel that
+        # came before the pid existed left the "cancelled" marker, which the job checks right after writing its pid
+        done = lambda rc: f"echo exit={rc} > {q['job.done']}.tmp && mv {q['job.done']}.tmp {q['job.done']}"  # noqa: E731
         wall = max(1, int(resources.minutes)) * 60
         run = f"bash {q['job.sh']}"
         if contain is not None:
             box = d / "box"
             c = contain.but(rw=contain.rw + (str(box),), gpu=bool(resources.gpus))
             run = shlex.join(c.argv(["bash", str(box / "job.sh")], home=str(box / "home"), tmp=str(box / "tmp")))
-        inner = (f"trap 'echo exit=143 > {q['job.done']}; exit 143' TERM; echo $$ > {q['job.pid']}; "
+        inner = (f"trap {shlex.quote(done(143) + '; exit 143')} TERM; echo $$ > {q['job.pid']}; "
+                 f"[ -e {q['cancelled']} ] && {{ {done(143)}; exit 143; }}; "
                  f"( sleep {wall}; echo 1 > {q['timedout']}; kill -TERM -- -$$ ) & w=$!; "
                  f"( while :; do date +%s > {q['job.alive']}; sleep 60; done ) & hb=$!; "
-                 f"{run}; rc=$?; kill $w $hb 2>/dev/null; echo exit=$rc > {q['job.done']}")
+                 f"{run}; rc=$?; kill $w $hb 2>/dev/null; {done('$rc')}")
         return f"setsid nohup bash -c {shlex.quote(inner)} > {q['job.log']} 2>&1 < /dev/null &"
 
     def header(self, d: Path) -> str:
@@ -567,7 +572,7 @@ class EAFEndpoint:
         t0 = rec.resources.get("launched_at", rec.submitted_at)
         h = rec.handle
         done = self._read(h, "job.done")
-        if done is not None:
+        if done is not None and done.strip().split("=")[-1].isdigit():
             code = done.strip().split("=")[-1]
             cancelled, timedout = self._read(h, "cancelled") is not None, self._read(h, "timedout") is not None
             state = "completed" if code == "0" else ("cancelled" if cancelled and not timedout else "failed")
@@ -576,7 +581,9 @@ class EAFEndpoint:
         elif self.clock() - t0 > 60 * rec.resources.get("minutes", 60) + 120:
             js = JobStatus("failed", "no exit record after the wall time (server culled or stopped?)", slice_, rec.job_id)
         elif self._read(h, "job.pid") is None and self.clock() - t0 > 120:
-            js = JobStatus("failed", "the job never started in the server terminal", slice_, rec.job_id)
+            js = (JobStatus("cancelled", "cancelled before it started", slice_, rec.job_id)
+                  if self._read(h, "cancelled") is not None else
+                  JobStatus("failed", "the job never started in the server terminal", slice_, rec.job_id))
         else:
             s = self.hub.server()
             if not (s and s.get("ready")):
@@ -648,11 +655,11 @@ class EAFEndpoint:
         st = self._job_state(rec)
         if st.state != "working":
             return st.state
-        pid = (self._read(handle, "job.pid") or "").strip()
-        if not pid.isdigit():
-            raise EndpointError(f"eaf: {handle!r} has no pid yet; retry")
+        # the marker first, then the pid: a job that writes its pid after this finds the marker and stops at once
         (Path(rec.remote_dir) / "cancelled").write_text(str(self.clock()))
-        self.hub.send(f"kill -TERM -- -{pid} 2>/dev/null || kill -TERM {pid}")
+        pid = (self._read(handle, "job.pid") or "").strip()
+        if pid.isdigit():
+            self.hub.send(f"kill -TERM -- -{pid} 2>/dev/null || kill -TERM {pid}")
         return "cancelled"
 
     def after_results(self, handle: str) -> None:

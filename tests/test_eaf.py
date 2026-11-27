@@ -681,3 +681,28 @@ def test_a_job_of_another_size_waits_for_the_running_one(tmp_path, watchers):
     assert ep.status("big").state == "completed"                     # this call also launches "small"
     assert hub.starts == ["2g.20gb", "1g.10gb"] and hub.stops == 1
     assert ep.state.get("small").resources["slice"] == "1g.10gb" and not ep.status("small").queued
+
+
+@needs_setsid
+def test_a_cancel_before_the_job_has_a_pid_stops_it_at_its_start(tmp_path):
+    """The typed line may run after the cancel (the terminal is slow, or the job was just launched): the cancel leaves
+    a marker, and the job stops as soon as it has written its pid, before its script runs."""
+    hub = FakeHub(run=False)                     # the terminal runs nothing until we say so
+    ep, _ = make(tmp_path, hub)
+    ep.submit("h", "touch ran\nsleep 60\n", Resources(cores=1, mem_gb=1, gpus=0, minutes=5))
+    assert ep.cancel("h") == "cancelled" and (ep._dir("h") / "cancelled").exists()
+    subprocess.run(["bash", "-c", hub.sent[-1]], check=True, cwd=tmp_path)   # now the line runs
+    wait_done(ep, "h")
+    st = ep.status("h")
+    assert st.state == "cancelled" and st.exit_code == 143 and not (tmp_path / "ran").exists()
+
+
+def test_a_half_written_exit_record_is_not_an_end(tmp_path):
+    hub = FakeHub(run=False)
+    ep, _ = make(tmp_path, hub)
+    ep.submit("h", "true\n", Resources(cores=1, mem_gb=1, gpus=0, minutes=5))
+    (ep._dir("h") / "job.pid").write_text("1\n")
+    (ep._dir("h") / "job.done").write_text("")                 # created, not yet written
+    assert ep.status("h").state == "working"
+    (ep._dir("h") / "job.done").write_text("exit=0\n")
+    assert ep.status("h").state == "completed"
