@@ -23,7 +23,7 @@ package and keep their own settings.
 ## Install and test
 
 ```bash
-python -m pip install -e '.[test]'        # add ,eaf for the EAF terminal client
+python -m pip install -e '.[test]'        # add ,eaf for the EAF terminal client, ,iri for the IRI service
 python -m pytest -q
 ```
 
@@ -154,6 +154,12 @@ and `--gpu`. `stage_file(src, kind, name, sha256, size)` copies a pinned submit-
 that run a shipped SIF with the worker's Apptainer, unpacking it to a sandbox where /dev/fuse is missing. Details, the
 job layout and what has been run against a real schedd: [docs/jobsub.md](docs/jobsub.md).
 
+## An IRI service in front of an endpoint
+
+`hependpoints.iri` (extra `iri`) is a per-user service that speaks the IRI Facility API v1 and runs its jobs through an
+endpoint, today the EAF: `hepep-iri`, then any IRI client talks to `http://127.0.0.1:8460/api/v1`. See
+[docs/iri.md](docs/iri.md).
+
 ## Plugging in an experiment
 
 The endpoints never know the experiment. The experiment package supplies:
@@ -205,6 +211,7 @@ The same script runs on the grid with `JobsubEndpoint(environment=env, image=...
 - [docs/slurm-recovery.md](docs/slurm-recovery.md): durable intents, locks, reconciliation, limits
 - [docs/jobsub.md](docs/jobsub.md): the jobsub endpoint, its job layout, and what has been checked on a real grid
 - [docs/artifact-bindings.md](docs/artifact-bindings.md): snapshots, pinned inputs and image checks
+- [docs/iri.md](docs/iri.md): the IRI service, its resources, settings and limits
 
 License: Apache-2.0 (LICENSE, NOTICE).
 

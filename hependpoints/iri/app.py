@@ -1,0 +1,240 @@
+"""The HTTP face: the part of the IRI Facility API v1 that a job needs, under /api/v1.
+
+Filesystem calls answer with a task id, as the specification says; here the work is already done when the call
+returns, so the first GET of the task has the result. Calls of the specification that are missing answer 501, which
+is how IRI clients learn what a facility offers. Every call that reads or changes anything needs the bearer token
+(localhost on a shared machine is open to every user of that machine); only the status calls are open.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import threading
+import uuid
+from collections import OrderedDict
+from typing import Callable, Optional
+
+from fastapi import Body, Depends, FastAPI, File, Query, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
+
+from .. import __version__
+from . import PREFIX
+from .config import Settings
+from .fs import Files, Refused
+from .jobs import JobStore, SpecError
+from .resources import Backend, Unavailable
+
+MAX_TASKS = 2000
+
+
+class Problem(Exception):
+    def __init__(self, status: int, title: str, detail: str = ""):
+        self.status, self.title, self.detail = status, title, detail
+
+
+def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
+    app = FastAPI(title=cfg.facility_name, version=__version__,
+                  docs_url=f"{PREFIX}/docs", openapi_url=f"{PREFIX}/openapi.json", redoc_url=None)
+    storage = backend.storage
+    files = Files(storage.roots)
+    compute_ids = [r.id for r in backend.compute]
+    started = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tasks: "OrderedDict[str, dict]" = OrderedDict()
+    tasks_lock = threading.Lock()
+
+    @app.exception_handler(Problem)
+    async def problem(request: Request, exc: Problem):
+        return JSONResponse(status_code=exc.status, media_type="application/problem+json",
+                            content={"type": "about:blank", "status": exc.status, "title": exc.title,
+                                     "detail": exc.detail, "instance": str(request.url)})
+
+    def user(request: Request) -> None:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        token = token.strip() if scheme.lower() == "bearer" else ""
+        try:
+            ok = bool(token) and backend.check_token(token)
+        except Unavailable as e:
+            raise Problem(503, "Service Unavailable", str(e)) from None
+        if not ok:
+            raise Problem(401, "Unauthorized", ("no bearer token" if not token else "the bearer token is not the "
+                                                "user's") + ". " + backend.notes.get("token_hint", ""))
+
+    auth = [Depends(user)]
+
+    # -- facility, resources, projects ---------------------------------------------------------------------------
+    def base(request: Request) -> str:
+        return str(request.base_url).rstrip("/") + PREFIX
+
+    def resources(request: Request) -> list:
+        b = base(request)
+        try:
+            site_up = "unknown" if backend.alive is None else ("up" if backend.alive() else "down")
+        except Exception:  # noqa: BLE001 -- a status page must not fail
+            site_up = "unknown"
+        rows = [(r.id, "compute", r.description, site_up, "compute", r.group) for r in backend.compute]
+        rows.append((storage.id, "storage", storage.description + ": " + ", ".join(map(str, files.roots)),
+                     "up" if all(p.is_dir() for p in files.roots) else "down", "filesystem", storage.group))
+        return [{"id": rid, "name": rid, "description": desc, "last_modified": started, "group": group,
+                 "current_status": status, "resource_type": rtype, "supported_endpoints": [endpoint],
+                 "self_uri": f"{b}/status/resources/{rid}", "site_uri": f"{b}/facility/sites/local",
+                 "capability_uris": []} for rid, rtype, desc, status, endpoint, group in rows]
+
+    @app.get(f"{PREFIX}/facility")
+    def facility(request: Request):
+        b = base(request)
+        return {"id": "hepep-iri", "name": cfg.facility_name, "short_name": "hepep-iri",
+                "description": "An IRI Facility API that the user runs for themself in front of hep-endpoints. Not "
+                               "a service of the site.",
+                "organization_name": cfg.organization, "last_modified": started,
+                "self_uri": f"{b}/facility", "site_uris": [f"{b}/facility/sites/local"]}
+
+    @app.get(f"{PREFIX}/status/resources")
+    def status_resources(request: Request, name: Optional[str] = None, resource_type: Optional[str] = None):
+        return [r for r in resources(request)
+                if (name is None or r["name"] == name) and (resource_type is None or r["resource_type"] == resource_type)]
+
+    @app.get(f"{PREFIX}/status/resources/{{resource_id}}")
+    def status_resource(request: Request, resource_id: str):
+        for r in resources(request):
+            if r["id"] == resource_id:
+                return r
+        raise Problem(404, "Not Found", f"no resource {resource_id!r}")
+
+    @app.get(f"{PREFIX}/compute/resources")
+    def compute_resources(request: Request):
+        return [r for r in resources(request) if r["resource_type"] == "compute"]
+
+    @app.get(f"{PREFIX}/filesystem/resources")
+    def filesystem_resources(request: Request):
+        return [r for r in resources(request) if r["resource_type"] == "storage"]
+
+    def project(request: Request) -> dict:
+        return {"id": cfg.project, "name": cfg.project, "description": f"The {cfg.project} project",
+                "user_ids": [cfg.user], "last_modified": started,
+                "self_uri": f"{base(request)}/account/projects/{cfg.project}"}
+
+    @app.get(f"{PREFIX}/account/projects", dependencies=auth)
+    def projects(request: Request):
+        return [project(request)]
+
+    @app.get(f"{PREFIX}/account/projects/{{project_id}}", dependencies=auth)
+    def one_project(request: Request, project_id: str):
+        if project_id != cfg.project:
+            raise Problem(404, "Not Found", f"no project {project_id!r}")
+        return project(request)
+
+    @app.get(f"{PREFIX}/account/projects/{{project_id}}/project_allocations", dependencies=auth)
+    def allocations(project_id: str):
+        return []                           # no accounting by allocation
+
+    # -- compute -------------------------------------------------------------------------------------------------
+    def compute(resource_id: str) -> None:
+        if resource_id not in compute_ids:
+            raise Problem(404, "Not Found", f"{resource_id!r} is not a compute resource; "
+                                            f"choose from {', '.join(compute_ids)}")
+
+    @app.post(f"{PREFIX}/compute/job/{{resource_id}}", dependencies=auth)
+    def submit(resource_id: str, spec: dict = Body(...)):
+        compute(resource_id)
+        try:
+            return store.submit(resource_id, spec).as_iri(include_spec=True)
+        except SpecError as e:
+            raise Problem(400, "Bad Request", str(e)) from None
+
+    @app.get(f"{PREFIX}/compute/status/{{resource_id}}/{{job_id}}", dependencies=auth)
+    def job_status(resource_id: str, job_id: str, include_spec: bool = False):
+        compute(resource_id)
+        job = store.get(resource_id, job_id)
+        if job is None:
+            raise Problem(404, "Not Found", f"no job {job_id!r} on {resource_id}")
+        return job.as_iri(include_spec)
+
+    @app.post(f"{PREFIX}/compute/status/{{resource_id}}", dependencies=auth)
+    def job_list(resource_id: str, offset: int = 0, limit: int = 100, historical: bool = False,
+                 include_spec: bool = False, filters: Optional[dict] = Body(default=None)):
+        compute(resource_id)
+        jobs = store.list(resource_id, historical)[max(0, offset):max(0, offset) + max(0, limit)]
+        return [j.as_iri(include_spec) for j in jobs]
+
+    @app.delete(f"{PREFIX}/compute/cancel/{{resource_id}}/{{job_id}}", dependencies=auth, status_code=204)
+    def cancel(resource_id: str, job_id: str):
+        compute(resource_id)
+        if store.cancel(resource_id, job_id) is None:
+            raise Problem(404, "Not Found", f"no job {job_id!r} on {resource_id}")
+        return Response(status_code=204)
+
+    # -- filesystem: done at once, reported as a finished task ---------------------------------------------------
+    def task(request: Request, resource_id: str, command: str, args: dict, work: Callable[[], object],
+             status_code: int = 200) -> JSONResponse:
+        if resource_id != storage.id:
+            raise Problem(404, "Not Found", f"{resource_id!r} is not a storage resource; use {storage.id}")
+        try:
+            done = {"status": "completed", "result": {"output": work()}}
+        except Refused as e:
+            raise Problem(403, "Forbidden", str(e)) from None
+        except OSError as e:
+            done = {"status": "failed", "result": {"error": f"{type(e).__name__}: {e.strerror or e}"}}
+        tid = uuid.uuid4().hex
+        with tasks_lock:
+            tasks[tid] = {"id": tid, **done, "command": {"router": "filesystem", "command": command, "args": args}}
+            while len(tasks) > MAX_TASKS:
+                tasks.popitem(last=False)
+        return JSONResponse(status_code=status_code,
+                            content={"task_id": tid, "task_uri": f"{base(request)}/task/{tid}"})
+
+    @app.get(f"{PREFIX}/filesystem/ls/{{resource_id}}", dependencies=auth)
+    def fs_ls(request: Request, resource_id: str, path: str = "", showHidden: bool = False,
+              show_hidden: bool = False):
+        hidden = showHidden or show_hidden
+        return task(request, resource_id, "ls", {"path": path}, lambda: files.ls(path, hidden))
+
+    @app.get(f"{PREFIX}/filesystem/view/{{resource_id}}", dependencies=auth)
+    def fs_view(request: Request, resource_id: str, path: str = "", size: int = 5 * 1024 * 1024, offset: int = 0):
+        return task(request, resource_id, "view", {"path": path}, lambda: files.view(path, size, offset))
+
+    @app.get(f"{PREFIX}/filesystem/head/{{resource_id}}", dependencies=auth)
+    def fs_head(request: Request, resource_id: str, path: str = "", lines: int = 10):
+        return task(request, resource_id, "head", {"path": path}, lambda: files.lines(path, lines))
+
+    @app.get(f"{PREFIX}/filesystem/tail/{{resource_id}}", dependencies=auth)
+    def fs_tail(request: Request, resource_id: str, path: str = "", lines: int = 10):
+        return task(request, resource_id, "tail", {"path": path}, lambda: files.lines(path, lines, tail=True))
+
+    @app.get(f"{PREFIX}/filesystem/stat/{{resource_id}}", dependencies=auth)
+    def fs_stat(request: Request, resource_id: str, path: str = "", dereference: bool = False):
+        return task(request, resource_id, "stat", {"path": path}, lambda: files.stat(path, dereference))
+
+    @app.post(f"{PREFIX}/filesystem/mkdir/{{resource_id}}", dependencies=auth)
+    def fs_mkdir(request: Request, resource_id: str, body: dict = Body(...)):
+        path, parent = body.get("path") or "", bool(body.get("parent", False))
+        return task(request, resource_id, "mkdir", {"path": path}, lambda: files.mkdir(path, parent), 201)
+
+    @app.post(f"{PREFIX}/filesystem/upload/{{resource_id}}", dependencies=auth)
+    async def fs_upload(request: Request, resource_id: str, path: str = Query(default=""),
+                        file: UploadFile = File(...)):
+        if not path:
+            raise Problem(400, "Bad Request", "give the path of the file to write")
+        data = await file.read()
+        return task(request, resource_id, "upload", {"path": path}, lambda: files.upload(path, data))
+
+    @app.api_route(f"{PREFIX}/filesystem/{{command}}/{{resource_id}}", methods=["GET", "POST", "PUT", "DELETE"],
+                   dependencies=auth)
+    def fs_missing(command: str, resource_id: str):
+        if command in ("ls", "view", "head", "tail", "stat", "mkdir", "upload"):
+            raise Problem(405, "Method Not Allowed", f"filesystem/{command} is offered, with another method")
+        raise Problem(501, "Not Implemented", f"filesystem/{command} is not offered by this service")
+
+    # -- tasks ---------------------------------------------------------------------------------------------------
+    @app.get(f"{PREFIX}/task/{{task_id}}", dependencies=auth)
+    def get_task(task_id: str):
+        with tasks_lock:
+            t = tasks.get(task_id)
+        if t is None:
+            raise Problem(404, "Not Found", f"no task {task_id!r} (results are kept in memory, for a while)")
+        return t
+
+    @app.get(f"{PREFIX}/task", dependencies=auth)
+    def list_tasks():
+        with tasks_lock:
+            return list(tasks.values())
+
+    return app

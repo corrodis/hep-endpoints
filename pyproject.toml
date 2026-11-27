@@ -13,7 +13,11 @@ dependencies = []
 
 [project.optional-dependencies]
 eaf = ["websocket-client"]
-test = ["pytest"]
+iri = ["websocket-client", "fastapi>=0.110", "uvicorn>=0.29", "python-multipart>=0.0.9"]
+test = ["pytest", "httpx"]
+
+[project.scripts]
+hepep-iri = "hependpoints.iri.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["hependpoints*"]

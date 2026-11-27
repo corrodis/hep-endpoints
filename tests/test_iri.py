@@ -1,0 +1,277 @@
+"""The IRI service end to end, as an IRI client sees it: a fake JupyterHub behind the EAF endpoint, and the line the
+endpoint types into the server terminal run in a local bash, as the EAF terminal would run it. No EAF, no network."""
+import json
+import time
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+
+from fastapi.testclient import TestClient                       # noqa: E402
+
+from hependpoints import EndpointError                          # noqa: E402
+from hependpoints.eaf import EAFEndpoint, slice_of              # noqa: E402
+from hependpoints.iri import PREFIX                              # noqa: E402
+from hependpoints.iri.app import create_app                     # noqa: E402
+from hependpoints.iri.config import Settings                    # noqa: E402
+from hependpoints.iri.eaf import build                          # noqa: E402
+from hependpoints.iri.jobs import FINAL, JobStore               # noqa: E402
+from test_eaf import setsid_on_path                             # noqa: E402,F401  (fixture)
+
+TOKEN = "good-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+pytestmark = pytest.mark.usefixtures("setsid_on_path")
+
+
+class FakeHub:
+    """Server life cycle in memory; `send` runs the typed line in a local bash."""
+    hub = ""
+
+    def __init__(self):
+        self.srv, self.starts, self.stops, self.sent, self.token = None, [], 0, [], TOKEN
+
+    def _token(self):
+        if not self.token:
+            raise EndpointError("eaf: no hub token file (HEPEP_EAF_TOKEN_FILE)")
+        return self.token
+
+    def server(self):
+        return self.srv
+
+    def start(self, options):
+        self.starts.append(options)
+        self.srv = {"ready": True, "pending": None, "url": "/user/u/", "user_options": options,
+                    "started": f"start-{len(self.starts)}"}
+
+    def stop(self):
+        self.stops += 1
+        self.srv = None
+
+    def user_name(self):
+        return "u"
+
+    def call(self, method, path, body=None):
+        return 200, None
+
+    def send(self, line):
+        import subprocess
+        self.sent.append(line)
+        subprocess.run(["bash", "-c", line], check=True)
+
+
+class Service:
+    def __init__(self, tmp_path):
+        self.work = tmp_path / "shared" / "work"
+        self.work.mkdir(parents=True)
+        self.state = tmp_path / "state"
+        self.cfg = Settings(roots=(self.work,), state_dir=self.state, user="u", project="proj", poll_s=0.01)
+        self.hub = FakeHub()
+        self.endpoint = EAFEndpoint(workdir=str(self.work / "jobs"), shared_prefix=str(tmp_path / "shared"),
+                                    state_dir=self.state / "eaf", hub_client=self.hub, start_timeout_s=2,
+                                    poll_s=0.01, linger_s=0, idle_stop="inline")
+        self.backend = build(self.cfg, endpoint=self.endpoint)
+        self.new_app()
+
+    def new_app(self):
+        self.store = JobStore(list(self.backend.compute), self.cfg.jobs_dir, poll_s=0.01)
+        self.http = TestClient(create_app(self.cfg, self.store, self.backend))
+
+    def url(self, path):
+        return f"{PREFIX}/{path}"
+
+    def get(self, path, **kw):
+        return self.http.get(self.url(path), headers=AUTH, **kw)
+
+    def post(self, path, **kw):
+        return self.http.post(self.url(path), headers=AUTH, **kw)
+
+    def output(self, response):
+        """The output of the task a filesystem call answered with."""
+        assert response.status_code in (200, 201), response.text
+        task = self.get(f"task/{response.json()['task_id']}").json()
+        assert task["status"] == "completed", task
+        return task["result"]["output"]
+
+    def run(self, job_id, resource="eaf-cpu", timeout_s=20.0):
+        """Step the job loop until the job is final; its IRI status."""
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            self.store.step()
+            status = self.get(f"compute/status/{resource}/{job_id}").json()["status"]
+            if status["state"] in FINAL:
+                self.store.step()                       # one more pass: the idle stop
+                return status
+            time.sleep(0.05)
+        raise AssertionError(f"job {job_id} did not finish: {status}")
+
+
+@pytest.fixture
+def svc(tmp_path):
+    return Service(tmp_path)
+
+
+def script(svc, name, text):
+    d = svc.work / "run1"
+    assert svc.output(svc.post("filesystem/mkdir/eaf-storage", json={"path": str(d), "parent": True}))["type"] == "directory"
+    r = svc.post("filesystem/upload/eaf-storage", params={"path": str(d / name)},
+                 files={"file": (name, text.encode(), "application/octet-stream")})
+    assert svc.output(r) == str(d / name)
+    return d
+
+
+def spec(d, name="run.sh", **extra):
+    return {"executable": "/bin/bash", "arguments": [name], "directory": str(d), "name": "t",
+            "stdout_path": str(d / "out.txt"), "stderr_path": str(d / "err.txt"),
+            "attributes": {"duration": 120}, **extra}
+
+
+def test_open_calls_need_no_token_and_the_rest_do(svc):
+    r = svc.http.get(svc.url("status/resources"))
+    assert r.status_code == 200
+    assert {x["id"]: x["resource_type"] for x in r.json()} == {
+        "eaf-cpu": "compute", "eaf-gpu": "compute", "eaf-gpu-10gb": "compute", "eaf-gpu-20gb": "compute",
+        "eaf-gpu-40gb": "compute", "eaf-storage": "storage"}
+    assert svc.http.get(svc.url("facility")).status_code == 200
+    for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": f"token {TOKEN}"}):
+        r = svc.http.get(svc.url("account/projects"), headers=headers)
+        assert r.status_code == 401 and r.json()["status"] == 401
+    assert svc.get("account/projects").json()[0]["id"] == "proj"
+    svc.hub.token = ""                                                       # the token file is missing
+    r = svc.get("account/projects")
+    assert r.status_code == 503 and "token file" in r.json()["detail"]
+
+
+def test_a_job_from_upload_to_result(svc):
+    d = script(svc, "run.sh", 'echo "{\\"x\\": $((6 * $N))}" > results.json\necho done\n')
+    r = svc.post("compute/job/eaf-cpu", json=spec(d, environment={"N": "7"}))
+    assert r.status_code == 200, r.text
+    job = r.json()
+    assert job["status"]["state"] == "new" and job["job_spec"]["executable"] == "/bin/bash"
+    assert svc.post("compute/status/eaf-cpu", json={}).json()[0]["id"] == job["id"]
+
+    status = svc.run(job["id"])
+    assert (status["state"], status["exit_code"]) == ("completed", 0)
+    assert svc.hub.starts == [{"profile": svc.endpoint.cpu_profile, "imagecpu": svc.endpoint.cpu_image}]
+
+    view = svc.output(svc.get("filesystem/view/eaf-storage", params={"path": str(d / "results.json")}))
+    assert json.loads(view["content"]) == {"x": 42}
+    names = [e["name"] for e in svc.output(svc.get("filesystem/ls/eaf-storage", params={"path": str(d)}))]
+    assert names == ["err.txt", "out.txt", "results.json", "run.sh"]
+    assert svc.output(svc.get("filesystem/tail/eaf-storage", params={"path": str(d / "out.txt"), "lines": 1}))["content"] == "done\n"
+    # finished jobs leave the default listing, and the server the service started is stopped again
+    assert svc.post("compute/status/eaf-cpu", json={}).json() == []
+    assert len(svc.post("compute/status/eaf-cpu", params={"historical": "true"}, json={}).json()) == 1
+    assert svc.hub.stops == 1 and svc.hub.srv is None
+
+
+def test_a_failing_job_reports_its_exit_code(svc):
+    d = script(svc, "run.sh", "exit 3\n")
+    status = svc.run(svc.post("compute/job/eaf-cpu", json=spec(d)).json()["id"])
+    assert (status["state"], status["exit_code"]) == ("failed", 3)
+
+
+def test_cancel(svc):
+    d = script(svc, "run.sh", "sleep 60\n")
+    job_id = svc.post("compute/job/eaf-cpu", json=spec(d)).json()["id"]
+    svc.store.step()
+    assert svc.get(f"compute/status/eaf-cpu/{job_id}").json()["status"]["state"] == "active"
+    assert svc.http.delete(svc.url(f"compute/cancel/eaf-cpu/{job_id}"), headers=AUTH).status_code == 204
+    assert svc.run(job_id)["state"] == "canceled"
+    assert svc.http.delete(svc.url("compute/cancel/eaf-cpu/nope"), headers=AUTH).status_code == 404
+
+
+def test_a_second_job_waits_as_queued(svc):
+    d = script(svc, "run.sh", "sleep 60\n")
+    first = svc.post("compute/job/eaf-cpu", json=spec(d)).json()["id"]
+    second = svc.post("compute/job/eaf-cpu", json=spec(d)).json()["id"]
+    svc.store.step()
+    assert svc.get(f"compute/status/eaf-cpu/{first}").json()["status"]["state"] == "active"
+    st = svc.get(f"compute/status/eaf-cpu/{second}").json()["status"]
+    assert st["state"] == "queued" and st["message"].startswith("queued")
+    for j in (first, second):
+        svc.http.delete(svc.url(f"compute/cancel/eaf-cpu/{j}"), headers=AUTH)
+    assert svc.run(first)["state"] == "canceled" and svc.run(second)["state"] == "canceled"
+
+
+def test_the_users_own_server_is_used_but_never_stopped(svc):
+    svc.hub.srv = {"ready": True, "pending": None, "url": "/user/u/", "started": "by-hand",
+                   "user_options": {"profile": "some-cpu-profile", "imagecpu": "x"}}
+    d = script(svc, "run.sh", "true\n")
+    assert svc.run(svc.post("compute/job/eaf-cpu", json=spec(d)).json()["id"])["state"] == "completed"
+    assert svc.hub.starts == [] and svc.hub.stops == 0 and svc.hub.srv["started"] == "by-hand"
+
+
+def test_a_cpu_server_started_by_hand_refuses_a_gpu_job(svc):
+    svc.hub.srv = {"ready": True, "pending": None, "url": "/user/u/", "started": "by-hand",
+                   "user_options": {"profile": "some-cpu-profile", "imagecpu": "x"}}
+    d = script(svc, "run.sh", "true\n")
+    status = svc.run(svc.post("compute/job/eaf-gpu", json=spec(d)).json()["id"], "eaf-gpu")
+    assert status["state"] == "failed" and "did not start" in status["message"]
+    assert svc.hub.stops == 0
+
+
+def test_gpu_jobs_start_gpu_servers_of_the_asked_size(svc):
+    d = script(svc, "run.sh", "true\n")
+    r = svc.post("compute/job/eaf-gpu-10gb", json=spec(d, resources={"gpu_cores_per_process": 1}))
+    assert svc.run(r.json()["id"], "eaf-gpu-10gb")["state"] == "completed"
+    assert slice_of(svc.hub.starts[0]) == "1g.10gb" and svc.hub.starts[0]["profile"] == svc.endpoint.profile
+    r = svc.post("compute/job/eaf-gpu", json=spec(d))
+    assert svc.run(r.json()["id"], "eaf-gpu")["state"] == "completed"
+    assert slice_of(svc.hub.starts[1]) == svc.endpoint.slices[0]
+
+
+def test_what_cannot_be_served_is_refused_with_a_reason(svc):
+    d = script(svc, "run.sh", "true\n")
+    for bad, word in ((spec(d, container={"image": "x"}), "container"),
+                      (spec(d, resources={"node_count": 2}), "node_count"),
+                      (spec(d, resources={"gpu_cores_per_process": 1}), "no GPU"),
+                      (spec(d, directory="relative"), "absolute"),
+                      (spec(d, directory=str(d / "missing")), "does not exist"),
+                      ({"arguments": ["x"]}, "executable")):
+        r = svc.post("compute/job/eaf-cpu", json=bad)
+        assert r.status_code == 400 and word in r.json()["detail"], r.text
+    assert svc.post("compute/job/eaf-storage", json=spec(d)).status_code == 404
+    assert svc.get("compute/status/eaf-cpu/nope").status_code == 404
+
+
+def test_files_stay_inside_the_roots(svc, tmp_path):
+    outside = tmp_path / "secret.txt"
+    outside.write_text("no")
+    (svc.work / "link").symlink_to(outside)
+    for path in (str(outside), str(svc.work / "link"), str(svc.work / ".." / "secret.txt"), "relative", ""):
+        assert svc.get("filesystem/view/eaf-storage", params={"path": path}).status_code == 403, path
+    r = svc.post("filesystem/upload/eaf-storage", params={"path": str(tmp_path / "new.txt")},
+                 files={"file": ("f", b"x", "application/octet-stream")})
+    assert r.status_code == 403 and not (tmp_path / "new.txt").exists()
+    assert svc.get("filesystem/ls/eaf-cpu", params={"path": str(svc.work)}).status_code == 404
+
+
+def test_a_missing_file_is_a_failed_task_and_missing_calls_say_so(svc):
+    r = svc.get("filesystem/view/eaf-storage", params={"path": str(svc.work / "nothing.json")})
+    task = svc.get(f"task/{r.json()['task_id']}").json()
+    assert task["status"] == "failed" and "No such file" in task["result"]["error"]
+    assert svc.http.delete(svc.url("filesystem/rm/eaf-storage"), headers=AUTH, params={"path": "/x"}).status_code == 501
+    assert svc.get("filesystem/mkdir/eaf-storage", params={"path": "/"}).status_code == 405
+    # how some clients ask whether upload exists: an empty path must not answer 501
+    r = svc.post("filesystem/upload/eaf-storage", params={"path": ""}, files={"file": ("probe", b"", "application/octet-stream")})
+    assert r.status_code == 400
+
+
+def test_jobs_survive_a_restart(svc):
+    d = svc.work / "run2"
+    d.mkdir()
+    (d / "run.sh").write_text("true\n")
+    job = svc.store.submit("eaf-cpu", spec(d))
+    svc.new_app()                                                           # the service restarted
+    assert svc.store.jobs[job.id].spec == job.spec
+    assert svc.run(job.id)["state"] == "completed"
+
+
+def test_settings_from_a_preset(tmp_path, monkeypatch):
+    from hependpoints.iri.config import from_env
+    p = tmp_path / "p.env"
+    p.write_text(f"HEPEP_IRI_PROJECT=exp\nHEPEP_IRI_ROOTS={tmp_path}/a:{tmp_path}/b\nHEPEP_IRI_PORT=9000\n")
+    monkeypatch.setenv("HEPEP_PRESET", str(p))
+    cfg = from_env()
+    assert (cfg.project, cfg.port, cfg.roots) == ("exp", 9000, (tmp_path / "a", tmp_path / "b"))
