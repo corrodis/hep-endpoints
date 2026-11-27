@@ -26,7 +26,8 @@ class FakeHub:
     def start(self, options):
         self.starts.append(slice_of(options))
         ok = slice_of(options) in self.available
-        self.srv = {"ready": ok, "pending": None if ok else "spawn", "url": "/user/u/", "user_options": options}
+        self.srv = {"ready": ok, "pending": None if ok else "spawn", "url": "/user/u/", "user_options": options,
+                    "started": f"2026-01-01T00:00:{len(self.starts):02d}Z"}
 
     def stop(self):
         self.stops += 1
@@ -332,19 +333,56 @@ def test_watcher_command_names_the_module_and_settings(tmp_path):
 
 def test_cli_stop_idle_with_endpoint_factory(tmp_path, capsys):
     hub = FakeHub(available=("4g.40gb",), run=False)
-    hub.start({"imagegpu": "x-40gb"})
+    hub.start({"imagegpu": "x-40gb"})                  # started outside the endpoint (by hand)
 
     def factory(**kw):
         return EAFEndpoint(hub_client=hub, **kw)
-    assert main(["stop-idle", "--state-dir", str(tmp_path / "s"), "--workdir", str(tmp_path / "w"),
-                 "--shared-prefix", str(tmp_path)], endpoint_cls=factory) == 0
+    args = ["stop-idle", "--state-dir", str(tmp_path / "s"), "--workdir", str(tmp_path / "w"),
+            "--shared-prefix", str(tmp_path)]
+    assert main(args, endpoint_cls=factory) == 0
+    assert "not stopped" in capsys.readouterr().out and hub.srv is not None
+    assert main(args + ["--force"], endpoint_cls=factory) == 0
     assert "stopped" in capsys.readouterr().out and hub.srv is None
 
 
-def test_records_from_before_the_status_fields_still_load(tmp_path):
+def by_hand(hub, started="2025-12-31T23:00:00Z"):
+    """A server the user started at the hub, with notebooks in it."""
+    hub.srv = {"ready": True, "pending": None, "url": "/user/u/", "started": started,
+               "user_options": {"profile": "p", "imagegpu": "x-20gb"}}
+
+
+def test_a_server_started_by_hand_is_used_but_never_stopped(tmp_path, watchers):
     hub = FakeHub(run=False)
-    ep, _ = make(tmp_path, hub)
-    final = {"state": "failed", "message": "exit 2", "site_state": "2g.20gb", "job_id": ""}   # no queued/exit_code
-    ep.state.put(JobRecord("old", "sha", "", str(ep._dir("old")), ep.clock(), {"minutes": 5}, final=final))
-    st = ep.status("old")
-    assert (st.state, st.queued, st.exit_code) == ("failed", False, None)
+    by_hand(hub)
+    ep, clock = make(tmp_path, hub, linger_s=60)
+    ep.submit("h", "true\n", Resources(minutes=5))
+    assert hub.starts == [] and ep.state.get("h").resources["launched_at"]          # ran in the user's server
+    (ep._dir("h") / "job.pid").write_text("1"); (ep._dir("h") / "job.done").write_text("exit=0\n")
+    assert ep.status("h").state == "completed"
+    clock.t += 61
+    ep.after_results("h")
+    assert not ep.stop_idle() and not ep.wait_and_stop()
+    assert hub.stops == 0 and hub.srv["started"] == "2025-12-31T23:00:00Z"
+    assert ep.stop_idle(force=True) and hub.srv is None                             # only when forced
+
+
+def test_only_the_server_the_endpoint_started_is_its_own(tmp_path, watchers):
+    hub = FakeHub(run=False)
+    ep, clock = make(tmp_path, hub, linger_s=0)
+    ep.submit("a", "true\n", Resources(minutes=5))
+    assert ep.owns(hub.srv) and hub.starts == ["4g.40gb", "2g.20gb"]
+    by_hand(hub, "2026-02-02T00:00:00Z")                 # the user stopped it and started their own
+    assert not ep.owns(hub.srv)
+    (ep._dir("a") / "job.pid").write_text("1"); (ep._dir("a") / "job.done").write_text("exit=0\n")
+    assert ep.status("a").state == "completed" and hub.srv is not None and hub.stops == 1   # 1: the 40gb spawn
+    assert not ep.owns({"ready": True})                   # no start time reported: not ours
+
+
+def test_take_over_stops_any_server(tmp_path, monkeypatch, watchers):
+    hub = FakeHub(run=False)
+    by_hand(hub)
+    monkeypatch.setenv("HEPEP_EAF_TAKE_OVER", "1")
+    ep, _ = make(tmp_path, hub, linger_s=0)
+    assert ep.take_over and ep.owns(hub.srv)
+    assert ep.stop_idle() and hub.srv is None
+    assert not make(tmp_path / "b", FakeHub(), take_over=False)[0].take_over

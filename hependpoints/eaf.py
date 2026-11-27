@@ -21,7 +21,11 @@ mount (under ``shared_prefix``), which that host reads directly: no transfer. Th
 * cancels by killing the job's process group (``job.pid``), not the server (a queued job is just dropped);
 * stops the server when it falls idle: ``after_results`` and ``status`` stop it once no job runs or waits and
   ``linger_s`` (default 120 s) have passed since the last job ended; ``stop_idle`` does the same at once
-  (``python -m hependpoints.eaf stop-idle``, or a cron).
+  (``python -m hependpoints.eaf stop-idle``, or a cron);
+* stops only a server it started itself. The user may have started their one server by hand, with notebooks open in
+  it: such a server is used for jobs but never stopped. The endpoint records the ``started`` time of each server it
+  starts (``.server-owned`` in the state dir) and counts a server as its own only when the hub reports that time.
+  ``take_over`` treats every server as its own; ``stop_idle(force=True)`` (``stop-idle --force``) stops any server.
 
 Configuration (arguments, else the environment):
 
@@ -31,6 +35,7 @@ Configuration (arguments, else the environment):
   hub             $HEPEP_EAF_HUB             default https://analytics-hub.fnal.gov
   linger_s        $HEPEP_EAF_LINGER_S, else $EAF_LINGER_S    default 120
   max_age_s       $HEPEP_EAF_MAX_AGE_S, else $EAF_MAX_AGE_S  server lifetime cap, if the hub enforces one
+  take_over       $HEPEP_EAF_TAKE_OVER (1/true)  also stop servers this endpoint did not start (default off)
   state_dir       $HEPEP_STATE_DIR/<name>    local job records (default ~/.hependpoints/eaf)
   environment     JobEnvironment             variable prefix, preamble, and the ``runtime`` hook (``runtime()``)
   profile, image  the hub spawner profile and the GPU image pattern (FNAL EAF defaults below)
@@ -132,6 +137,7 @@ class EAFEndpoint:
     TOKEN_VARS = ("HEPEP_EAF_TOKEN_FILE", "EAF_TOKEN_FILE")
     LINGER_VARS = ("HEPEP_EAF_LINGER_S", "EAF_LINGER_S")
     MAX_AGE_VARS = ("HEPEP_EAF_MAX_AGE_S", "EAF_MAX_AGE_S")
+    TAKE_OVER_VARS = ("HEPEP_EAF_TAKE_OVER",)
     CONFIG_HINT = site.DEFAULT_HINT
     WATCHER_MODULE = "hependpoints.eaf"
 
@@ -142,7 +148,7 @@ class EAFEndpoint:
                  linger_s: Optional[float] = None, max_age_s: Optional[float] = None,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  name: str = "eaf", environment: Optional[JobEnvironment] = None, profile: str = PROFILE,
-                 image: str = IMAGE, **_ignored):
+                 image: str = IMAGE, take_over: Optional[bool] = None, **_ignored):
         self.name = name
         self.workdir = (workdir or site.require(*self.WORKDIR_VARS, hint=self.CONFIG_HINT)).rstrip("/")
         self.shared_prefix = shared_prefix or site.require(*self.SHARED_PREFIX_VARS, hint=self.CONFIG_HINT)
@@ -162,6 +168,8 @@ class EAFEndpoint:
         self.linger_s = float(self._first(self.LINGER_VARS) or 120 if linger_s is None else linger_s)
         env_age = self._first(self.MAX_AGE_VARS)
         self.max_age_s = float(env_age) if max_age_s is None and env_age else max_age_s
+        self.take_over = (take_over if take_over is not None
+                          else (self._first(self.TAKE_OVER_VARS) or "").lower() in ("1", "true", "yes"))
 
     @staticmethod
     def _first(names) -> Optional[str]:
@@ -186,6 +194,27 @@ class EAFEndpoint:
         return p.read_text() if p.exists() else None
 
     # -- server --------------------------------------------------------------------------------------------------
+    @property
+    def _owned_file(self) -> Path:
+        return self.state.root / ".server-owned"
+
+    def _mark_ours(self, s: dict) -> None:
+        """Remember the server this endpoint just started, by the start time the hub reports for it."""
+        self._owned_file.write_text((s or {}).get("started") or "")
+
+    def owns(self, s: Optional[dict]) -> bool:
+        """True when `s` is a server this endpoint started (or take_over is set). A server the user started by hand,
+        or one whose start time is unknown, is not ours."""
+        if not s:
+            return False
+        if self.take_over:
+            return True
+        started = s.get("started") or ""
+        try:
+            return bool(started) and self._owned_file.read_text().strip() == started
+        except FileNotFoundError:
+            return False
+
     def _ready_server(self, resources: Resources) -> dict:
         """The running server, or start one: slices in order."""
         s = self.hub.server()
@@ -212,6 +241,7 @@ class EAFEndpoint:
             while self.clock() - t0 < self.start_timeout_s:
                 s = self.hub.server()
                 if s and s.get("ready"):
+                    self._mark_ours(s)
                     return s
                 self.sleep(self.poll_s)
             tried.append(sl)
@@ -487,9 +517,10 @@ class EAFEndpoint:
             self.sleep(min(left + 1, 60))
         return False
 
-    def stop_idle(self, linger: bool = False) -> bool:
+    def stop_idle(self, linger: bool = False, force: bool = False) -> bool:
         """Stop the server when no job runs or waits; with linger, only linger_s after the last job ended (so points
-        arriving in a burst reuse the slice). True if a stop was sent."""
+        arriving in a burst reuse the slice). Only a server this endpoint started is stopped, unless force. True if a
+        stop was sent."""
         if self._running_job() or self._queue():
             return False
         if linger:
@@ -497,8 +528,9 @@ class EAFEndpoint:
             if ends and self.clock() - max(ends) < self.linger_s:
                 return False
         s = self.hub.server()
-        if s and (s.get("ready") or s.get("pending")):
+        if s and (s.get("ready") or s.get("pending")) and (force or self.owns(s)):
             self.hub.stop()
+            self._owned_file.unlink(missing_ok=True)
             return True
         return False
 
@@ -514,6 +546,8 @@ def main(argv=None, endpoint_cls=EAFEndpoint, default_state_dir: Optional[str] =
     ap.add_argument("--workdir", default=None, help="job directories (default: the endpoint's)")
     ap.add_argument("--shared-prefix", default=None, help="shared storage prefix (default: the endpoint's)")
     ap.add_argument("--wait", action="store_true", help="stop-idle: wait for the linger time first (the watcher)")
+    ap.add_argument("--force", action="store_true",
+                    help="stop-idle: stop the server even if this endpoint did not start it (e.g. started by hand)")
     a = ap.parse_args(argv)
     kw = {k: v for k, v in (("workdir", a.workdir), ("shared_prefix", a.shared_prefix)) if v}
     ep = endpoint_cls(state_dir=a.state_dir, **kw)
@@ -529,7 +563,8 @@ def main(argv=None, endpoint_cls=EAFEndpoint, default_state_dir: Optional[str] =
         finally:
             (ep.state.root / ".watcher.pid").unlink(missing_ok=True)
     else:
-        print("stopped" if ep.stop_idle() else "not stopped (a job runs, or no server)")
+        print("stopped" if ep.stop_idle(force=a.force) else
+              "not stopped (a job runs, no server, or a server this endpoint did not start: --force)")
     return 0
 
 

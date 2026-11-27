@@ -102,12 +102,15 @@ dependency lines are part of the job file, so they are part of the request's ide
 | `hub` | `HEPEP_EAF_HUB` | default `https://analytics-hub.fnal.gov` |
 | `linger_s` | `HEPEP_EAF_LINGER_S` (or `EAF_LINGER_S`) | idle time before the server is stopped (default 120 s) |
 | `max_age_s` | `HEPEP_EAF_MAX_AGE_S` (or `EAF_MAX_AGE_S`) | server lifetime, if the hub enforces one |
+| `take_over` | `HEPEP_EAF_TAKE_OVER` | `1`: also stop servers this endpoint did not start (default off) |
 
 One job runs at a time on the user's single slice; later submits queue and launch on later `status` calls. When a
 `status` call (or `after_results`) sees the last job end, the server is stopped once `linger_s` has passed: at once
 if it already has, otherwise by a detached `stop-idle --wait` watcher, so a caller that stops polling does not leave
 the slice running.
-`python -m hependpoints.eaf {server,jobs,stop-idle}` inspects or stops the server.
+Only a server the endpoint started itself is ever stopped: a server the user started by hand (notebooks open) is
+used for jobs but left running. `python -m hependpoints.eaf {server,jobs,stop-idle}` inspects or stops the server;
+`stop-idle --force` stops it whoever started it.
 
 ### `jobsub`
 
