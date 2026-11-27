@@ -3,7 +3,8 @@
 Site paths come from configuration (see hependpoints/site.py and the README). Public locations stay allowed:
 /cvmfs, system paths (/usr, /bin, /dev, /proc, /etc), relative and home-relative paths, and placeholders such as
 /path/to. Experiment names and experiment configuration prefixes may appear only in the provenance files (NOTICE,
-and the README's provenance and users paragraphs), never in the package, its tests or its docs.
+and the README's provenance and users paragraphs), never in the package, its tests or its docs. The one exception is
+the presets (hependpoints/presets/*.env): a preset exists to name an experiment's site paths.
 """
 import hashlib
 import os
@@ -48,6 +49,7 @@ HOME_DIR = re.compile(r"~/(?!\.)[A-Za-z0-9_]")
 EXPERIMENT = re.compile(r"(?i)(?<![A-Za-z0-9])(?:mu2e\w*|nova|dune|crv|m2fs_?\w*|fastsimkit\w*|crvfs\w*|"
                         r"uva|rivanna|afton)(?![A-Za-z0-9])")
 EXPERIMENT_ALLOWED = {"NOTICE", "README.md"}
+PRESET_DIR = "hependpoints/presets/"
 
 SELF = Path(__file__).resolve()
 
@@ -88,7 +90,10 @@ def _violations():
         if text is None:
             continue
         rel = str(path.relative_to(ROOT))
-        patterns = (USER_NAMES, SITE_PATH, TMP_DIR, HOME_DIR) + (() if rel in EXPERIMENT_ALLOWED else (EXPERIMENT,))
+        if rel.startswith(PRESET_DIR) and rel.endswith(".env"):
+            patterns = (USER_NAMES, TMP_DIR, HOME_DIR)       # a preset names site paths and its experiment
+        else:
+            patterns = (USER_NAMES, SITE_PATH, TMP_DIR, HOME_DIR) + (() if rel in EXPERIMENT_ALLOWED else (EXPERIMENT,))
         for lineno, line in enumerate(text.splitlines(), 1):
             for rx in patterns:
                 m = rx.search(line)

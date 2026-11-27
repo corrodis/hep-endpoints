@@ -60,6 +60,14 @@ a retry of the same request reconciles (finds the job by its token) and never su
 
 ## Configuration
 
+### Presets
+
+`HEPEP_PRESET=<name>` loads `hependpoints/presets/<name>.env` (or a file given by path): `HEPEP_*=value` lines with the
+defaults of a site or an experiment, `$USER` and `$HOME` filled in. A variable set in the environment overrides the
+preset. `example.env` is the template; [hependpoints/presets/README.md](hependpoints/presets/README.md) says how to add
+one. Job records default to `~/.hependpoints`; the package warns when they land in the home directory, and a preset
+or `HEPEP_STATE_DIR` moves them.
+
 ### `slurm_ssh`
 
 | Argument | Variable | Meaning |

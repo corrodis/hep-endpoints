@@ -32,7 +32,8 @@ def test_state_root(clean_env, tmp_path):
     clean_env.setenv("HEPEP_STATE_DIR", str(tmp_path / "s"))
     assert site.state_dir("eaf") == tmp_path / "s" / "eaf"
     clean_env.delenv("HEPEP_STATE_DIR")
-    assert site.state_root() == Path("~/.hependpoints").expanduser()
+    with pytest.warns(UserWarning, match="inside the home directory"):       # the default lies in home: warned
+        assert site.state_root() == Path("~/.hependpoints").expanduser()
 
 
 def test_registry(tmp_path):

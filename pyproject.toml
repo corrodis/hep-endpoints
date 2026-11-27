@@ -18,5 +18,8 @@ test = ["pytest"]
 [tool.setuptools.packages.find]
 include = ["hependpoints*"]
 
+[tool.setuptools.package-data]
+hependpoints = ["presets/*.env", "presets/README.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
