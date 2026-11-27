@@ -275,3 +275,15 @@ def test_settings_from_a_preset(tmp_path, monkeypatch):
     monkeypatch.setenv("HEPEP_PRESET", str(p))
     cfg = from_env()
     assert (cfg.project, cfg.port, cfg.roots) == ("exp", 9000, (tmp_path / "a", tmp_path / "b"))
+
+
+def test_the_service_runs_jobs_in_a_named_server_of_its_own(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    for k, v in (("HEPEP_EAF_SHARED_PREFIX", shared), ("HEPEP_EAF_WORKDIR", shared / "jobs"),
+                 ("HEPEP_EAF_TOKEN_FILE", tmp_path / "t")):
+        monkeypatch.setenv(k, str(v))
+    backend = build(Settings(state_dir=tmp_path / "state"))
+    ep = backend.compute[0].endpoint
+    assert ep.server_name == "hepep" and ep.hub.server_name == "hepep" and ep.idle_stop == "inline"
+    monkeypatch.setenv("HEPEP_EAF_SERVER_NAME", "-")
+    assert build(Settings(state_dir=tmp_path / "state2")).compute[0].endpoint.hub.server_name == ""

@@ -30,6 +30,8 @@ mount (under ``shared_prefix``), which that host reads directly: no transfer. Th
   (``python -m hependpoints.eaf stop-idle``, or a cron). Inside the linger a detached watcher process waits it out
   (``idle_stop="watcher"``, the default); a caller that keeps running, such as a server, sets ``idle_stop="inline"``
   and calls ``tick()`` regularly instead, so no process is left behind;
+* runs in the user's default server, or in a named server (``server_name``) so that the user's own default server
+  is never in the way; a named server is removed when it is stopped;
 * stops only a server it started itself. The user may have started their one server by hand, with notebooks open in
   it: such a server is used for jobs but never stopped. The endpoint records the ``started`` time of each server it
   starts (``.server-owned`` in the state dir) and counts a server as its own only when the hub reports that time.
@@ -44,6 +46,8 @@ Configuration (arguments, else the environment):
   linger_s        $HEPEP_EAF_LINGER_S, else $EAF_LINGER_S    default 120
   max_age_s       $HEPEP_EAF_MAX_AGE_S, else $EAF_MAX_AGE_S  server lifetime cap, if the hub enforces one
   take_over       $HEPEP_EAF_TAKE_OVER (1/true)  also stop servers this endpoint did not start (default off)
+  server_name     $HEPEP_EAF_SERVER_NAME     a named server to run jobs in (the hub must allow named servers); unset
+                                             or "-": the user's default server
   idle_stop       $HEPEP_EAF_IDLE_STOP       "watcher" (default: a detached process stops the server after the linger)
                                              or "inline" (the caller calls tick())
   state_dir       $HEPEP_STATE_DIR/<name>    local job records (default ~/.hependpoints/eaf)
@@ -63,6 +67,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import ssl
 import time
@@ -84,10 +89,18 @@ HUB = "https://analytics-hub.fnal.gov"
 
 
 class HubClient:
-    """The JupyterHub REST calls the endpoint needs (token auth), plus terminal stdin over a websocket."""
+    """The JupyterHub REST calls the endpoint needs (token auth), plus terminal stdin over a websocket.
 
-    def __init__(self, hub: str, token_file: str, timeout_s: float = 60.0):
+    server_name "" is the user's default server; any other name is a named server (if the hub allows them), which
+    is removed again when stopped, so that it does not keep one of the user's named-server places."""
+
+    def __init__(self, hub: str, token_file: str, timeout_s: float = 60.0, server_name: str = ""):
         self.hub, self.token_file, self.timeout_s = hub.rstrip("/"), token_file, timeout_s
+        self.server_name = server_name
+
+    def _server_path(self) -> str:
+        user = self.user()["name"]
+        return f"/hub/api/users/{user}/servers/{self.server_name}" if self.server_name else f"/hub/api/users/{user}/server"
 
     def _token(self) -> str:
         if not self.token_file or not os.path.exists(self.token_file):
@@ -114,13 +127,25 @@ class HubClient:
         return self.call("GET", "/hub/api/user")[1]
 
     def server(self) -> Optional[dict]:
-        return (self.user().get("servers") or {}).get("")
+        return (self.user().get("servers") or {}).get(self.server_name)
 
     def start(self, options: dict) -> None:
-        self.call("POST", f"/hub/api/users/{self.user()['name']}/server", options)
+        try:
+            self.call("POST", self._server_path(), options)
+        except EndpointError as e:
+            if self.server_name and "maximum" in str(e):
+                raise EndpointError(f"{e} -- the hub allows only so many named servers: remove one you no longer "
+                                    "need at the hub's home page, or set HEPEP_EAF_SERVER_NAME=- to use the default "
+                                    "server") from None
+            raise
 
     def stop(self) -> None:
-        self.call("DELETE", f"/hub/api/users/{self.user()['name']}/server")
+        self.call("DELETE", self._server_path(), {"remove": True} if self.server_name else None)
+
+    def activity(self, when: str) -> None:
+        """Report activity for this server (the hub's idle culler counts activity, not CPU)."""
+        self.call("POST", f"/hub/api/users/{self.user()['name']}/activity",
+                  {"last_activity": when, "servers": {self.server_name: {"last_activity": when}}})
 
     def user_name(self) -> str:
         return self.user()["name"]
@@ -170,6 +195,7 @@ class EAFEndpoint:
     CPU_IMAGE_VARS = ("HEPEP_EAF_CPU_IMAGE",)
     SLICES_VARS = ("HEPEP_EAF_SLICES",)
     IDLE_STOP_VARS = ("HEPEP_EAF_IDLE_STOP",)
+    SERVER_NAME_VARS = ("HEPEP_EAF_SERVER_NAME",)
     SLICE_TIMEOUT_VARS = ("HEPEP_EAF_SLICE_TIMEOUT_S",)
     CONFIG_HINT = site.DEFAULT_HINT
     WATCHER_MODULE = "hependpoints.eaf"
@@ -182,7 +208,8 @@ class EAFEndpoint:
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  name: str = "eaf", environment: Optional[JobEnvironment] = None, profile: str = PROFILE,
                  image: str = IMAGE, take_over: Optional[bool] = None, cpu_profile: Optional[str] = None,
-                 cpu_image: Optional[str] = None, idle_stop: Optional[str] = None, **_ignored):
+                 cpu_image: Optional[str] = None, idle_stop: Optional[str] = None,
+                 server_name: Optional[str] = None, **_ignored):
         self.name = name
         self.workdir = (workdir or site.require(*self.WORKDIR_VARS, hint=self.CONFIG_HINT)).rstrip("/")
         self.shared_prefix = shared_prefix or site.require(*self.SHARED_PREFIX_VARS, hint=self.CONFIG_HINT)
@@ -205,8 +232,13 @@ class EAFEndpoint:
         self.state = StateDir(Path(state_dir).expanduser() if state_dir is not None else site.state_dir(name))
         # inline: a stop is due once the linger has passed (also after a restart, if a server of ours may still run)
         self._stop_pending = self.idle_stop == "inline" and self._owned_file.exists()
+        name = server_name if server_name is not None else (self._first(self.SERVER_NAME_VARS) or "")
+        self.server_name = "" if name == "-" else name
+        if self.server_name and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", self.server_name):
+            raise EndpointError(f"eaf: server_name {self.server_name!r}: letters, digits, _ and - only")
         self.hub = hub_client or HubClient(hub or site.setting("HEPEP_EAF_HUB", HUB),
-                                           token_file or self._first(self.TOKEN_VARS) or "")
+                                           token_file or self._first(self.TOKEN_VARS) or "",
+                                           server_name=self.server_name)
         self.start_timeout_s, self.poll_s = start_timeout_s, poll_s
         if slice_timeout_s is None:
             env_st = self._first(self.SLICE_TIMEOUT_VARS)
@@ -518,7 +550,10 @@ class EAFEndpoint:
         try:
             import datetime as _dt
             now = _dt.datetime.fromtimestamp(self.clock(), _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-            self.hub.call("POST", f"/hub/api/users/{self.hub.user_name()}/activity", {"last_activity": now})
+            if hasattr(self.hub, "activity"):
+                self.hub.activity(now)
+            else:
+                self.hub.call("POST", f"/hub/api/users/{self.hub.user_name()}/activity", {"last_activity": now})
         except (EndpointError, AttributeError, KeyError):
             pass                                    # best effort: a failed ping must not fail a status call
 

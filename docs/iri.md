@@ -38,7 +38,12 @@ EAF resources:
    detached. One job runs at a time on the user's one server; others are `queued`.
 4. The client asks for the state (`compute/status`) and reads the results (`filesystem/view`).
 5. When no job is left, the loop stops the server the endpoint started, `HEPEP_EAF_LINGER_S` (default 120 s) after
-   the last job. A server the user started by hand is used when it fits and never stopped.
+   the last job, and removes it.
+
+Jobs run in a named server of their own, `hepep` (`HEPEP_EAF_SERVER_NAME`), next to the server the user works in,
+which is never touched. The hub must allow named servers, and the user needs a free named-server place (the EAF
+allows one besides the default server). With `HEPEP_EAF_SERVER_NAME=-` the jobs use the default server instead; a
+server the user started there by hand is used when it fits and never stopped.
 
 IRI states: `new`, `queued`, `active`, `completed`, `failed` (with `exit_code`), `canceled`.
 

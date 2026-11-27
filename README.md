@@ -114,6 +114,7 @@ dependency lines are part of the job file, so they are part of the request's ide
 | `slice_timeout_s` | `HEPEP_EAF_SLICE_TIMEOUT_S` | how long one slice may take to start before the next is tried (default 180 s) |
 | `cpu_profile` | `HEPEP_EAF_CPU_PROFILE` | spawner profile of a CPU server (default: the hub's FIFE CPU profile) |
 | `cpu_image` | `HEPEP_EAF_CPU_IMAGE` | image of a CPU server (default `AL9-pixi`) |
+| `server_name` | `HEPEP_EAF_SERVER_NAME` | run jobs in this named server (the hub must allow named servers); unset or `-`: the default server |
 | `take_over` | `HEPEP_EAF_TAKE_OVER` | `1`: also stop servers this endpoint did not start (default off) |
 
 A job that asks for no GPU (`gpus=0`) runs on a CPU server, a GPU job on a MIG slice; a CPU job also runs on a GPU

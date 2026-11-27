@@ -545,3 +545,64 @@ def test_idle_stop_setting(tmp_path, monkeypatch):
     assert make(tmp_path, FakeHub())[0].idle_stop == "inline"
     with pytest.raises(EndpointError, match="idle_stop"):
         make(tmp_path / "b", FakeHub(), idle_stop="cron")
+
+
+class RecordingHub:
+    """A HubClient whose HTTP calls are recorded; the hub's answers come from `servers`."""
+
+    def __new__(cls, server_name="", servers=None, refuse_start=None):
+        from hependpoints.eaf import HubClient
+
+        class Rec(HubClient):
+            def call(self, method, path, body=None):
+                self.calls.append((method, path, body))
+                if method == "GET" and path == "/hub/api/user":
+                    return 200, {"name": "u", "servers": self.servers}
+                if method == "POST" and self.refuse_start and path.endswith(("/server", "/servers/" + self.server_name)):
+                    raise EndpointError(f"eaf: POST {path} -> HTTP 400: {self.refuse_start}")
+                return 202, None
+        h = Rec("https://hub.example", token_file="", server_name=server_name)
+        h.calls, h.servers, h.refuse_start = [], servers or {}, refuse_start
+        return h
+
+
+def test_hub_calls_for_the_default_and_a_named_server():
+    d = RecordingHub(servers={"": {"ready": True}, "other": {"ready": True, "x": 1}})
+    assert d.server() == {"ready": True}
+    d.start({"profile": "p"}); d.stop(); d.activity("T")
+    assert [c for c in d.calls if c[0] != "GET"] == [
+        ("POST", "/hub/api/users/u/server", {"profile": "p"}), ("DELETE", "/hub/api/users/u/server", None),
+        ("POST", "/hub/api/users/u/activity", {"last_activity": "T", "servers": {"": {"last_activity": "T"}}})]
+    n = RecordingHub("hepep", servers={"": {"ready": True}, "hepep": {"ready": False, "pending": "spawn"}})
+    assert n.server() == {"ready": False, "pending": "spawn"}
+    n.start({"profile": "p"}); n.stop(); n.activity("T")
+    assert [c for c in n.calls if c[0] != "GET"] == [
+        ("POST", "/hub/api/users/u/servers/hepep", {"profile": "p"}),
+        ("DELETE", "/hub/api/users/u/servers/hepep", {"remove": True}),                 # removed: frees the place
+        ("POST", "/hub/api/users/u/activity", {"last_activity": "T", "servers": {"hepep": {"last_activity": "T"}}})]
+
+
+def test_a_full_named_server_place_says_what_to_do():
+    n = RecordingHub("hepep", refuse_start="User u already has the maximum of 1 named servers.")
+    with pytest.raises(EndpointError, match="maximum of 1 named servers.*HEPEP_EAF_SERVER_NAME=-"):
+        n.start({"profile": "p"})
+
+
+def test_server_name_setting(tmp_path, monkeypatch):
+    assert make(tmp_path, FakeHub())[0].server_name == ""
+    monkeypatch.setenv("HEPEP_EAF_SERVER_NAME", "hepep")
+    monkeypatch.setenv("HEPEP_EAF_TOKEN_FILE", str(tmp_path / "t"))
+    ep = EAFEndpoint(workdir=str(tmp_path / "w"), shared_prefix=str(tmp_path), state_dir=tmp_path / "s")
+    assert ep.server_name == "hepep" and ep.hub.server_name == "hepep"
+    monkeypatch.setenv("HEPEP_EAF_SERVER_NAME", "-")
+    assert EAFEndpoint(workdir=str(tmp_path / "w"), shared_prefix=str(tmp_path), state_dir=tmp_path / "s2").hub.server_name == ""
+    with pytest.raises(EndpointError, match="server_name"):
+        make(tmp_path / "b", FakeHub(), server_name="bad/name")
+
+
+def test_keepalive_reports_activity_of_the_endpoints_server(tmp_path):
+    hub = RecordingHub("hepep", servers={"hepep": {"ready": True, "url": "/user/u/hepep/", "started": "s",
+                                                    "user_options": {"imagecpu": "x"}}})
+    ep, _ = make(tmp_path, hub, server_name="hepep")
+    ep.keepalive()
+    assert hub.calls[-1][1] == "/hub/api/users/u/activity" and "hepep" in hub.calls[-1][2]["servers"]
