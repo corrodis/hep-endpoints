@@ -2,7 +2,7 @@
 
 Filesystem calls answer with a task id, as the specification says; here the work is already done when the call
 returns, so the first GET of the task has the result. Calls of the specification that are missing answer 501, which
-is how IRI clients learn what a facility offers. Every call that reads or changes anything needs the bearer token
+is how IRI clients learn what a facility offers; every error is a problem document (RFC 9457). Every call that reads or changes anything needs the bearer token
 (localhost on a shared machine is open to every user of that machine); only the status calls are open.
 """
 from __future__ import annotations
@@ -14,7 +14,9 @@ from collections import OrderedDict
 from typing import Callable, Optional
 
 from fastapi import Body, Depends, FastAPI, File, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__
 from . import PREFIX
@@ -41,11 +43,24 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
     tasks: "OrderedDict[str, dict]" = OrderedDict()
     tasks_lock = threading.Lock()
 
+    def problem_response(request: Request, status: int, title: str, detail: str) -> JSONResponse:
+        return JSONResponse(status_code=status, media_type="application/problem+json",
+                            content={"type": "about:blank", "status": status, "title": title,
+                                     "detail": detail, "instance": str(request.url)})
+
     @app.exception_handler(Problem)
     async def problem(request: Request, exc: Problem):
-        return JSONResponse(status_code=exc.status, media_type="application/problem+json",
-                            content={"type": "about:blank", "status": exc.status, "title": exc.title,
-                                     "detail": exc.detail, "instance": str(request.url)})
+        return problem_response(request, exc.status, exc.title, exc.detail)
+
+    @app.exception_handler(StarletteHTTPException)          # unknown paths (404), wrong methods (405)
+    async def http_problem(request: Request, exc: StarletteHTTPException):
+        titles = {404: "Not Found", 405: "Method Not Allowed"}
+        return problem_response(request, exc.status_code, titles.get(exc.status_code, "Error"), str(exc.detail))
+
+    @app.exception_handler(RequestValidationError)          # a request that does not match the schema
+    async def invalid(request: Request, exc: RequestValidationError):
+        detail = "; ".join(f"{'.'.join(map(str, e.get('loc', ())))}: {e.get('msg', '')}" for e in exc.errors())
+        return problem_response(request, 422, "Unprocessable Entity", detail)
 
     def user(request: Request) -> None:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -87,6 +102,41 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
                 "organization_name": cfg.organization, "last_modified": started,
                 "self_uri": f"{b}/facility", "site_uris": [f"{b}/facility/sites/local"]}
 
+    def site(request: Request) -> dict:
+        b = base(request)
+        return {"id": "local", "name": cfg.facility_name, "short_name": "local",
+                "description": "Where this service runs its jobs", "last_modified": started,
+                "operating_organization": cfg.organization, "self_uri": f"{b}/facility/sites/local",
+                "resource_uris": [r["self_uri"] for r in resources(request)]}
+
+    @app.get(f"{PREFIX}/facility/sites")
+    def sites(request: Request, name: Optional[str] = None, short_name: Optional[str] = None):
+        s = site(request)
+        return [s] if name in (None, s["name"]) and short_name in (None, s["short_name"]) else []
+
+    @app.get(f"{PREFIX}/facility/sites/{{site_id}}")
+    def one_site(request: Request, site_id: str):
+        if site_id != "local":
+            raise Problem(404, "Not Found", f"no site {site_id!r}; the one site is 'local'")
+        return site(request)
+
+    # No incidents or events are recorded: the state of the site is in each resource's current_status.
+    @app.get(f"{PREFIX}/status/incidents")
+    def incidents():
+        return []
+
+    @app.get(f"{PREFIX}/status/incidents/{{incident_id}}")
+    def one_incident(incident_id: str):
+        raise Problem(404, "Not Found", f"no incident {incident_id!r}; this service records none")
+
+    @app.get(f"{PREFIX}/status/events")
+    def events():
+        return []
+
+    @app.get(f"{PREFIX}/status/events/{{event_id}}")
+    def one_event(event_id: str):
+        raise Problem(404, "Not Found", f"no event {event_id!r}; this service records none")
+
     @app.get(f"{PREFIX}/status/resources")
     def status_resources(request: Request, name: Optional[str] = None, resource_type: Optional[str] = None):
         return [r for r in resources(request)
@@ -112,6 +162,15 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
                 "user_ids": [cfg.user], "last_modified": started,
                 "self_uri": f"{base(request)}/account/projects/{cfg.project}"}
 
+    # Capabilities are what allocations are given in; there is no accounting by allocation here.
+    @app.get(f"{PREFIX}/account/capabilities")
+    def capabilities():
+        return []
+
+    @app.get(f"{PREFIX}/account/capabilities/{{capability_id}}")
+    def one_capability(capability_id: str):
+        raise Problem(404, "Not Found", f"no capability {capability_id!r}; this service has none")
+
     @app.get(f"{PREFIX}/account/projects", dependencies=auth)
     def projects(request: Request):
         return [project(request)]
@@ -125,6 +184,18 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
     @app.get(f"{PREFIX}/account/projects/{{project_id}}/project_allocations", dependencies=auth)
     def allocations(project_id: str):
         return []                           # no accounting by allocation
+
+    @app.get(f"{PREFIX}/account/projects/{{project_id}}/project_allocations/{{allocation_id}}", dependencies=auth)
+    @app.get(f"{PREFIX}/account/projects/{{project_id}}/project_allocations/{{allocation_id}}/user_allocations",
+             dependencies=auth)
+    @app.get(f"{PREFIX}/account/projects/{{project_id}}/project_allocations/{{allocation_id}}/user_allocations/"
+             f"{{user_allocation_id}}", dependencies=auth)
+    def one_allocation(allocation_id: str):
+        raise Problem(404, "Not Found", f"no allocation {allocation_id!r}; this service has none")
+
+    @app.put(f"{PREFIX}/compute/job/{{resource_id}}/{{job_id}}", dependencies=auth)
+    def update_job(resource_id: str, job_id: str):
+        raise Problem(501, "Not Implemented", "a submitted job cannot be changed; cancel it and submit a new one")
 
     # -- compute -------------------------------------------------------------------------------------------------
     def compute(resource_id: str) -> None:
@@ -191,13 +262,25 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
     def fs_view(request: Request, resource_id: str, path: str = "", size: int = 5 * 1024 * 1024, offset: int = 0):
         return task(request, resource_id, "view", {"path": path}, lambda: files.view(path, size, offset))
 
+    def head_or_tail(request, resource_id, path, lines, bytes_, tail):
+        if lines is not None and bytes_ is not None:
+            raise Problem(400, "Bad Request", "give lines or bytes, not both")
+        command = "tail" if tail else "head"
+        if bytes_ is not None:
+            return task(request, resource_id, command, {"path": path, "bytes": bytes_},
+                        lambda: files.bytes(path, bytes_, tail=tail))
+        n = 10 if lines is None else lines
+        return task(request, resource_id, command, {"path": path, "lines": n}, lambda: files.lines(path, n, tail=tail))
+
     @app.get(f"{PREFIX}/filesystem/head/{{resource_id}}", dependencies=auth)
-    def fs_head(request: Request, resource_id: str, path: str = "", lines: int = 10):
-        return task(request, resource_id, "head", {"path": path}, lambda: files.lines(path, lines))
+    def fs_head(request: Request, resource_id: str, path: str = "", lines: Optional[int] = Query(None, ge=0),
+                bytes: Optional[int] = Query(None, ge=0)):  # noqa: A002 -- the specification's name
+        return head_or_tail(request, resource_id, path, lines, bytes, tail=False)
 
     @app.get(f"{PREFIX}/filesystem/tail/{{resource_id}}", dependencies=auth)
-    def fs_tail(request: Request, resource_id: str, path: str = "", lines: int = 10):
-        return task(request, resource_id, "tail", {"path": path}, lambda: files.lines(path, lines, tail=True))
+    def fs_tail(request: Request, resource_id: str, path: str = "", lines: Optional[int] = Query(None, ge=0),
+                bytes: Optional[int] = Query(None, ge=0)):  # noqa: A002
+        return head_or_tail(request, resource_id, path, lines, bytes, tail=True)
 
     @app.get(f"{PREFIX}/filesystem/stat/{{resource_id}}", dependencies=auth)
     def fs_stat(request: Request, resource_id: str, path: str = "", dereference: bool = False):
@@ -231,6 +314,13 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
         if t is None:
             raise Problem(404, "Not Found", f"no task {task_id!r} (results are kept in memory, for a while)")
         return t
+
+    @app.delete(f"{PREFIX}/task/{{task_id}}", dependencies=auth)
+    def delete_task(task_id: str):
+        with tasks_lock:
+            if tasks.pop(task_id, None) is None:
+                raise Problem(404, "Not Found", f"no task {task_id!r}")
+        return f"task {task_id} deleted"         # the specification answers with a string
 
     @app.get(f"{PREFIX}/task", dependencies=auth)
     def list_tasks():

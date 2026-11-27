@@ -4,11 +4,12 @@ an endpoint the way it runs them at a DOE facility (same calls, another address)
 The service runs as the user, on the machine where the user works, and listens on localhost by default. It speaks
 the part of the IRI Facility API v1 that a job needs:
 
-    status      facility, status/resources, compute/resources, filesystem/resources   (open, as in the spec)
-    account     account/projects                                                        (one project)
+    status      facility, facility/sites, status/resources, compute/resources,
+                filesystem/resources, status/incidents, status/events                  (open, as in the spec)
+    account     account/projects (one project), account/capabilities (none)
     compute     compute/job, compute/status, compute/cancel                             (the endpoint)
     filesystem  ls, view, head, tail, stat, mkdir, upload                               (files as the user)
-    task        task, task/{id}                                                         (filesystem results)
+    task        task, task/{id} (GET, DELETE)                                           (filesystem results)
 
 Behind it is one backend (``HEPEP_IRI_BACKEND``; today ``eaf``), which supplies the endpoint, the IRI resources, the
 storage roots and the check of the bearer token. The IRI code itself uses only the endpoint interface

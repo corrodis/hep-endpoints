@@ -303,3 +303,49 @@ def test_job_transitions_are_logged(svc, caplog):
     svc.run(job_id)
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert f"job {job_id} (eaf-cpu): submitted" in text and f"job {job_id} (eaf-cpu): failed (exit 3): exit 3" in text
+
+
+def test_sites_incidents_events_and_capabilities(svc):
+    get = lambda p: svc.http.get(svc.url(p))                                 # all open, as in the specification
+    [site] = get("facility/sites").json()
+    assert site["id"] == "local" and get("facility/sites/local").json() == site
+    assert get("facility").json()["site_uris"] == [site["self_uri"]]
+    assert sorted(u.rsplit("/", 1)[1] for u in site["resource_uris"]) == sorted(
+        r["id"] for r in get("status/resources").json())
+    assert all(r["site_uri"] == site["self_uri"] for r in get("status/resources").json())
+    for listing in ("status/incidents", "status/events", "account/capabilities"):
+        assert get(listing).json() == []
+        r = get(listing + "/x")
+        assert r.status_code == 404 and r.headers["content-type"] == "application/problem+json"
+    assert get("facility/sites/elsewhere").status_code == 404
+
+
+def test_errors_are_problem_documents_and_missing_calls_answer_501(svc):
+    r = svc.http.put(svc.url("compute/job/eaf-cpu/abc"), headers=AUTH, json={})
+    assert r.status_code == 501 and r.json()["title"] == "Not Implemented"
+    for r, code in ((svc.get("no/such/call"), 404), (svc.http.patch(svc.url("facility")), 405),
+                    (svc.get("filesystem/head/eaf-storage", params={"path": "/x", "lines": "many"}), 422)):
+        assert r.status_code == code and r.headers["content-type"] == "application/problem+json", r.text
+        assert r.json()["status"] == code
+    assert svc.get("account/projects/proj/project_allocations/a1").status_code == 404
+
+
+def test_head_and_tail_by_lines_or_bytes(svc):
+    f = svc.work / "f.txt"
+    f.write_text("".join(f"line {i}\n" for i in range(30)))
+    head = lambda **p: svc.output(svc.get("filesystem/head/eaf-storage", params={"path": str(f), **p}))
+    tail = lambda **p: svc.output(svc.get("filesystem/tail/eaf-storage", params={"path": str(f), **p}))
+    assert head()["content"].count("\n") == 10                                # default: 10 lines
+    assert tail(lines=2)["content"] == "line 28\nline 29\n"
+    assert head(bytes=6) == {"content": "line 0", "content_type": "bytes", "start_position": 0, "end_position": 6}
+    size = f.stat().st_size
+    assert tail(bytes=8) == {"content": "line 29\n", "content_type": "bytes", "start_position": size - 8,
+                             "end_position": size}
+    assert svc.get("filesystem/head/eaf-storage", params={"path": str(f), "lines": 1, "bytes": 1}).status_code == 400
+
+
+def test_a_task_can_be_deleted(svc):
+    tid = svc.get("filesystem/ls/eaf-storage", params={"path": str(svc.work)}).json()["task_id"]
+    assert svc.http.delete(svc.url(f"task/{tid}"), headers=AUTH).status_code == 200
+    assert svc.get(f"task/{tid}").status_code == 404
+    assert svc.http.delete(svc.url(f"task/{tid}"), headers=AUTH).status_code == 404

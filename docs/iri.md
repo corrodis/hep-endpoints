@@ -9,13 +9,15 @@ interface, so others can be added.
 
 | Group | Calls | Behind it |
 |---|---|---|
-| status | `facility`, `status/resources`, `compute/resources`, `filesystem/resources` | fixed answers; compute is "up" when the site answers |
-| account | `account/projects` | one project (`HEPEP_IRI_PROJECT`) |
+| status | `facility`, `facility/sites`, `status/resources`, `compute/resources`, `filesystem/resources` | fixed answers, one site; compute is "up" when the site answers |
+| | `status/incidents`, `status/events` | always empty: the state is in each resource's `current_status` |
+| account | `account/projects`, `account/capabilities` | one project (`HEPEP_IRI_PROJECT`); no allocations or capabilities |
 | compute | `compute/job`, `compute/status`, `compute/cancel` | the endpoint |
-| filesystem | `ls`, `view`, `head`, `tail`, `stat`, `mkdir`, `upload` | files as the user, inside `HEPEP_IRI_ROOTS`; answered as tasks |
-| task | `task`, `task/{id}` | results of the filesystem calls |
+| filesystem | `ls`, `view`, `head`, `tail` (`lines` or `bytes`), `stat`, `mkdir`, `upload` | files as the user, inside `HEPEP_IRI_ROOTS`; answered as tasks |
+| task | `task`, `task/{id}` (GET, DELETE) | results of the filesystem calls |
 
-Other calls answer 501. Interactive documentation: `/api/v1/docs`.
+Other calls of the specification answer 501 (changing a submitted job, the other filesystem commands); every error is
+a problem document (`application/problem+json`). Interactive documentation: `/api/v1/docs`.
 
 ## EAF resources
 

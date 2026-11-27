@@ -83,6 +83,17 @@ class Files:
         return {"content": "".join(chosen), "content_type": "lines",
                 "start_position": start, "end_position": start + len(chosen)}
 
+    def bytes(self, path: str, n: int, tail: bool = False) -> dict:
+        """The first or last n bytes (at most 5 MB)."""
+        p = self.resolve(path)
+        n = max(0, min(int(n), MAX_BYTES))
+        with open(p, "rb") as fh:
+            start = max(0, p.stat().st_size - n) if tail else 0
+            fh.seek(start)
+            data = fh.read(n)
+        return {"content": data.decode("utf-8", errors="replace"), "content_type": "bytes",
+                "start_position": start, "end_position": start + len(data)}
+
     def stat(self, path: str, dereference: bool = False) -> dict:
         p = self.resolve(path)
         s = p.stat() if dereference else p.lstat()
