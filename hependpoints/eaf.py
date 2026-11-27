@@ -70,6 +70,7 @@ point the idle watcher at their own module with WATCHER_MODULE.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shlex
@@ -88,6 +89,7 @@ IMAGE = "fife-al9-unpriv-htcondor-gpu-a100-{gb}gb"
 SLICES = ("2g.20gb", "1g.10gb")        # 4g.40gb only when a job asks for it or the setting lists it
 CPU_PROFILE = "fife-sl7-unpriv-interactive-htcondor"
 CPU_IMAGE = "AL9-pixi"
+log = logging.getLogger("hependpoints.eaf")      # server actions at INFO; silent unless the caller configures it
 SLICE_GB = {"4g.40gb": 40, "2g.20gb": 20, "1g.10gb": 10}
 HUB = "https://analytics-hub.fnal.gov"
 
@@ -326,6 +328,7 @@ class EAFEndpoint:
             if not self.owns(s):
                 raise EndpointError(f"eaf: a server ({have}) that this endpoint did not start is running, and the job "
                                     f"needs {need}: stop it at the hub (or set HEPEP_EAF_TAKE_OVER=1)")
+            log.info("stopping our idle server %s (%s): the next job needs %s", self._label(), have, need)
             self.hub.stop()                             # our idle server of the wrong kind or size: replaced
             self._owned_file.unlink(missing_ok=True)
             s = self._wait_gone()
@@ -339,7 +342,8 @@ class EAFEndpoint:
             try:
                 return self._start({"profile": self.profile, "imagegpu": self.image.format(gb=SLICE_GB[sl])}, sl,
                                    self.slice_timeout_s)
-            except EndpointError:
+            except EndpointError as e:
+                log.info("%s", e)
                 tried.append(sl)
         raise EndpointError(f"eaf: no capacity: no slice of {tried} started within {self.slice_timeout_s:.0f} s")
 
@@ -354,12 +358,14 @@ class EAFEndpoint:
 
     def _start(self, options: dict, what: str, timeout_s: float) -> dict:
         """Start a server with these options and wait for it; on a timeout cancel the spawn and raise."""
+        log.info("starting server %s: %s", self._label(), what)
         self.hub.start(options)
         t0 = self.clock()
         while self.clock() - t0 < timeout_s:
             s = self.hub.server()
             if s and s.get("ready"):
                 self._mark_ours(s)
+                log.info("server %s ready after %.0f s", self._label(), self.clock() - t0)
                 return s
             self.sleep(self.poll_s)
         self.hub.stop()                                 # cancel the spawn that did not get its resources
@@ -472,7 +478,11 @@ class EAFEndpoint:
             self._launch_failed(rec, e)             # launch_wait_s: queued with the reason, retried later
         return rec
 
+    def _label(self) -> str:
+        return repr(self.server_name) if self.server_name else "(default)"
+
     def _launch_failed(self, rec: JobRecord, e: EndpointError) -> None:
+        log.info("job %s not launched yet, retried later: %s", rec.handle, e)
         rec.resources["last_launch_error"] = str(e)[:300]
         rec.resources["last_launch_try"] = self.clock()
         self.state.put(rec)
@@ -498,6 +508,8 @@ class EAFEndpoint:
                 raise EndpointError(f"eaf: the server ({age / 60:.0f} min old) would reach its lifetime "
                                     f"{self.max_age_s / 60:.0f} min before a {res.minutes} min job ends; retry after it stops")
         self.hub.send(self.launch_line(Path(rec.remote_dir), res))
+        log.info("job %s launched in server %s (%s)", rec.handle, self._label(),
+                 slice_of(s.get("user_options")) or kind_of(s))
         rec.resources.update(slice=slice_of(s.get("user_options")), server=kind_of(s), launched_at=self.clock())
         self.state.put(rec)
 
@@ -711,6 +723,8 @@ class EAFEndpoint:
                 return False
         s = self.hub.server()
         if s and (s.get("ready") or s.get("pending")) and (force or self.owns(s)):
+            log.info("stopping server %s: %s", self._label(), "forced" if force else
+                     f"idle, linger of {self.linger_s:.0f} s over" if linger else "idle")
             self.hub.stop()
             self._owned_file.unlink(missing_ok=True)
             return True

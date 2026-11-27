@@ -20,6 +20,7 @@ class Settings:
     organization: str = ""
     user: str = ""
     poll_s: float = 10.0
+    access_log: bool = False                # one log line per HTTP request (a polling client makes many)
     state_dir: Optional[Path] = None        # default: <state root>/iri
 
     @property
@@ -43,4 +44,5 @@ def from_env() -> Settings:
         organization=site.setting("HEPEP_IRI_ORGANIZATION", ""),
         user=getpass.getuser(),
         poll_s=site.number("HEPEP_IRI_POLL_S", 10.0),
+        access_log=(site.setting("HEPEP_IRI_ACCESS_LOG") or "").lower() in ("1", "true", "yes"),
     )

@@ -647,3 +647,19 @@ def test_without_launch_wait_a_blocked_submit_still_raises(tmp_path, monkeypatch
         ep.submit("g", "true\n", Resources(gpus=1, minutes=5))
     monkeypatch.setenv("HEPEP_EAF_LAUNCH_WAIT_S", "120")
     assert make(tmp_path / "b", FakeHub())[0].launch_wait_s == 120
+
+
+def test_server_actions_are_logged(tmp_path, caplog, watchers):
+    import logging
+    caplog.set_level(logging.INFO, logger="hependpoints.eaf")
+    hub = FakeHub(available=("1g.10gb",), run=False)
+    ep, clock = make(tmp_path, hub, linger_s=0, server_name="hepep")
+    ep.submit("c", "true\n", Resources(minutes=5))
+    (ep._dir("c") / "job.pid").write_text("1"); (ep._dir("c") / "job.done").write_text("exit=0\n")
+    ep.status("c")                                                      # ends; linger 0: stopped at once
+    ep.submit("g", "true\n", Resources(gpus=1, minutes=5))              # 2g.20gb not free, then 1g.10gb
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    for line in ("starting server 'hepep': the CPU server", "server 'hepep' ready after", "job c launched in server "
+                 "'hepep' (cpu)", "stopping server 'hepep': idle, linger of 0 s over",
+                 "no capacity: 2g.20gb did not start", "job g launched in server 'hepep' (1g.10gb)"):
+        assert line in text, (line, text)

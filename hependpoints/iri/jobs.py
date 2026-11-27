@@ -11,6 +11,7 @@ exit_code, cancel(handle), and tick() where the endpoint has it.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -26,6 +27,7 @@ from .. import EndpointError, JobStatus, Resources
 from .resources import ComputeResource
 
 FINAL = ("completed", "failed", "canceled")
+log = logging.getLogger("hependpoints.iri")
 
 
 class SpecError(ValueError):
@@ -140,6 +142,9 @@ class JobStore:
                 return
             if state != job.state:
                 job.time = self.clock()
+                code = f" (exit {exit_code})" if exit_code is not None else ""
+                log.info("job %s (%s): %s%s%s", job.id, job.resource_id, state, code, f": {message}" if message
+                         and state in ("failed", "queued") else "")
             job.state, job.message = state, message
             if exit_code is not None:
                 job.exit_code = exit_code
@@ -158,6 +163,7 @@ class JobStore:
         with self._lock:
             self.jobs[job.id] = job
             self._save(job)
+        log.info("job %s (%s): submitted, %s", job.id, resource_id, spec.get("name") or spec.get("executable"))
         self.wake.set()
         return job
 
@@ -177,6 +183,7 @@ class JobStore:
             if job.state not in FINAL:
                 job.cancel = True
                 self._save(job)
+                log.info("job %s (%s): cancel requested", job.id, resource_id)
         self.wake.set()
         return job
 
@@ -234,7 +241,7 @@ class JobStore:
                 try:
                     self.step()
                 except Exception as e:  # noqa: BLE001 -- the loop must outlive one bad pass
-                    print(f"hepep-iri: job loop: {type(e).__name__}: {e}", flush=True)
+                    log.exception("job loop: %s: %s", type(e).__name__, e)
                 self.wake.wait(self.poll_s)
                 self.wake.clear()
         self._thread = threading.Thread(target=loop, name="hepep-iri-jobs", daemon=True)

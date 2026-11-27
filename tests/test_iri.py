@@ -293,3 +293,13 @@ def test_the_service_runs_jobs_in_a_named_server_of_its_own(tmp_path, monkeypatc
     assert ep.server_name == "hepep" and ep.hub.server_name == "hepep" and ep.idle_stop == "inline"
     monkeypatch.setenv("HEPEP_EAF_SERVER_NAME", "-")
     assert build(Settings(state_dir=tmp_path / "state2")).compute[0].endpoint.hub.server_name == ""
+
+
+def test_job_transitions_are_logged(svc, caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="hependpoints.iri")
+    d = script(svc, "run.sh", "exit 3\n")
+    job_id = svc.post("compute/job/eaf-cpu", json=spec(d)).json()["id"]
+    svc.run(job_id)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"job {job_id} (eaf-cpu): submitted" in text and f"job {job_id} (eaf-cpu): failed (exit 3): exit 3" in text
