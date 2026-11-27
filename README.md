@@ -40,6 +40,7 @@ from hependpoints import Resources, JobStatus, JobRecord, EndpointError, get
 ep = get("slurm_ssh", ...)                     # or construct the class directly
 rec: JobRecord = ep.submit(handle, script, Resources(cores=8, mem_gb=32, gpus=1, gpu_type="a100", minutes=60))
 st: JobStatus = ep.status(handle)              # st.state in working | completed | failed | cancelled
+                                               # st.queued, st.exit_code where the endpoint knows them
 files = ep.fetch(handle, dest_dir)             # copies the job's output directory to dest_dir/<handle>/
 ep.cancel(handle)
 ```

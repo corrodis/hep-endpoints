@@ -43,10 +43,15 @@ class Resources:
 
 @dataclass
 class JobStatus:
+    """state is one of STATES. queued: a working job that waits for its turn (scheduler queue, a busy slice) rather
+    than running; exit_code: the job script's exit code once it is known (None while working, or when the site gives
+    none). Endpoints that cannot tell leave both at their defaults; callers must not parse them out of message."""
     state: str
     message: str = ""
     site_state: str = ""
     job_id: str = ""
+    queued: bool = False
+    exit_code: Optional[int] = None
 
 
 @dataclass

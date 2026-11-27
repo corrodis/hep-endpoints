@@ -117,7 +117,7 @@ def test_run_complete_fetch_and_idempotent(tmp_path):
     script = 'echo hello; echo \'{"x": 1.5}\' > "$HEPEP_OUT/metrics.json"\n'
     rec = ep.submit("p1", script, Resources(minutes=5))
     wait_done(ep, "p1")
-    assert ep.status("p1").state == "completed"
+    assert ep.status("p1").state == "completed" and ep.status("p1").exit_code == 0
     files = ep.fetch("p1", tmp_path / "fetched")
     assert any(p.name == "metrics.json" for p in files) and "hello" in (tmp_path / "fetched/p1/job.log").read_text()
     assert ep.submit("p1", script, Resources(minutes=5)).spec_sha == rec.spec_sha                     # same job back
@@ -132,11 +132,13 @@ def test_failure_one_job_at_a_time_and_cancel(tmp_path):
     ep.submit("bad", "exit 3\n", Resources(minutes=5))
     wait_done(ep, "bad")
     assert ep.status("bad").state == "failed" and "exit 3" in ep.status("bad").message
+    assert ep.status("bad").exit_code == 3 and not ep.status("bad").queued
     ep.submit("long", "sleep 30\n", Resources(minutes=5))
     wait_pid(ep, "long")
     ep.submit("other", "true\n", Resources(minutes=5))                 # slice busy: queued, not refused
     st = ep.status("other")
-    assert st.state == "working" and st.message.startswith("queued")
+    assert st.state == "working" and st.message.startswith("queued") and st.queued and st.exit_code is None
+    assert not ep.status("long").queued                                # launched and running
     assert ep.cancel("long") == "cancelled"
     wait_done(ep, "long")
     assert ep.status("long").state == "cancelled"                      # this call also launches "other"
@@ -337,3 +339,12 @@ def test_cli_stop_idle_with_endpoint_factory(tmp_path, capsys):
     assert main(["stop-idle", "--state-dir", str(tmp_path / "s"), "--workdir", str(tmp_path / "w"),
                  "--shared-prefix", str(tmp_path)], endpoint_cls=factory) == 0
     assert "stopped" in capsys.readouterr().out and hub.srv is None
+
+
+def test_records_from_before_the_status_fields_still_load(tmp_path):
+    hub = FakeHub(run=False)
+    ep, _ = make(tmp_path, hub)
+    final = {"state": "failed", "message": "exit 2", "site_state": "2g.20gb", "job_id": ""}   # no queued/exit_code
+    ep.state.put(JobRecord("old", "sha", "", str(ep._dir("old")), ep.clock(), {"minutes": 5}, final=final))
+    st = ep.status("old")
+    assert (st.state, st.queued, st.exit_code) == ("failed", False, None)

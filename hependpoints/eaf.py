@@ -15,8 +15,9 @@ mount (under ``shared_prefix``), which that host reads directly: no transfer. Th
 * keeps the server alive while jobs run: every ``status`` call posts user activity to the hub (the idle culler counts
   only activity) and jobs write a heartbeat; ``max_age_s`` (if the hub enforces one) refuses jobs whose wall time
   would outlive the server, and a job that dies with its server is reported ``failed`` with that reason;
-* maps states from the files: ``job.done`` holds the exit code; no ``job.done`` and a live server is ``working``;
-  no ``job.done`` and no server, or a job past its wall time, is ``failed``;
+* maps states from the files: ``job.done`` holds the exit code (also in ``JobStatus.exit_code``); no ``job.done``
+  and a live server is ``working``; no ``job.done`` and no server, or a job past its wall time, is ``failed``; a job
+  waiting for the slice is ``working`` with ``JobStatus.queued`` set;
 * cancels by killing the job's process group (``job.pid``), not the server (a queued job is just dropped);
 * stops the server when it falls idle: ``after_results`` and ``status`` stop it once no job runs or waits and
   ``linger_s`` (default 120 s) have passed since the last job ended; ``stop_idle`` does the same at once
@@ -352,7 +353,8 @@ class EAFEndpoint:
             code = done.strip().split("=")[-1]
             cancelled, timedout = self._read(h, "cancelled") is not None, self._read(h, "timedout") is not None
             state = "completed" if code == "0" else ("cancelled" if cancelled and not timedout else "failed")
-            js = JobStatus(state, "timed out (wall time)" if timedout else f"exit {code}", slice_, rec.job_id)
+            js = JobStatus(state, "timed out (wall time)" if timedout else f"exit {code}", slice_, rec.job_id,
+                           exit_code=int(code) if code.isdigit() else None)
         elif self.clock() - t0 > 60 * rec.resources.get("minutes", 60) + 120:
             js = JobStatus("failed", "no exit record after the wall time (server culled or stopped?)", slice_, rec.job_id)
         elif self._read(h, "job.pid") is None and self.clock() - t0 > 120:
@@ -380,7 +382,8 @@ class EAFEndpoint:
         if not rec.resources.get("launched_at"):
             ahead = [r.handle for r in self._queue()].index(handle)
             err = rec.resources.get("last_launch_error", "")
-            return JobStatus("working", f"queued ({ahead} ahead){'; ' + err if err else ''}", "", rec.job_id)
+            return JobStatus("working", f"queued ({ahead} ahead){'; ' + err if err else ''}", "", rec.job_id,
+                             queued=True)
         js = self._job_state(rec)
         if js.state == "working":
             self.keepalive()
