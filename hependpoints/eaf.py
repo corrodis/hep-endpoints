@@ -27,7 +27,9 @@ mount (under ``shared_prefix``), which that host reads directly: no transfer. Th
 * cancels by killing the job's process group (``job.pid``), not the server (a queued job is just dropped);
 * stops the server when it falls idle: ``after_results`` and ``status`` stop it once no job runs or waits and
   ``linger_s`` (default 120 s) have passed since the last job ended; ``stop_idle`` does the same at once
-  (``python -m hependpoints.eaf stop-idle``, or a cron);
+  (``python -m hependpoints.eaf stop-idle``, or a cron). Inside the linger a detached watcher process waits it out
+  (``idle_stop="watcher"``, the default); a caller that keeps running, such as a server, sets ``idle_stop="inline"``
+  and calls ``tick()`` regularly instead, so no process is left behind;
 * stops only a server it started itself. The user may have started their one server by hand, with notebooks open in
   it: such a server is used for jobs but never stopped. The endpoint records the ``started`` time of each server it
   starts (``.server-owned`` in the state dir) and counts a server as its own only when the hub reports that time.
@@ -42,6 +44,8 @@ Configuration (arguments, else the environment):
   linger_s        $HEPEP_EAF_LINGER_S, else $EAF_LINGER_S    default 120
   max_age_s       $HEPEP_EAF_MAX_AGE_S, else $EAF_MAX_AGE_S  server lifetime cap, if the hub enforces one
   take_over       $HEPEP_EAF_TAKE_OVER (1/true)  also stop servers this endpoint did not start (default off)
+  idle_stop       $HEPEP_EAF_IDLE_STOP       "watcher" (default: a detached process stops the server after the linger)
+                                             or "inline" (the caller calls tick())
   state_dir       $HEPEP_STATE_DIR/<name>    local job records (default ~/.hependpoints/eaf)
   environment     JobEnvironment             variable prefix, preamble, and the ``runtime`` hook (``runtime()``)
   profile, image  the hub spawner profile and the GPU image pattern (FNAL EAF defaults below)
@@ -165,6 +169,7 @@ class EAFEndpoint:
     CPU_PROFILE_VARS = ("HEPEP_EAF_CPU_PROFILE",)
     CPU_IMAGE_VARS = ("HEPEP_EAF_CPU_IMAGE",)
     SLICES_VARS = ("HEPEP_EAF_SLICES",)
+    IDLE_STOP_VARS = ("HEPEP_EAF_IDLE_STOP",)
     SLICE_TIMEOUT_VARS = ("HEPEP_EAF_SLICE_TIMEOUT_S",)
     CONFIG_HINT = site.DEFAULT_HINT
     WATCHER_MODULE = "hependpoints.eaf"
@@ -177,7 +182,7 @@ class EAFEndpoint:
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  name: str = "eaf", environment: Optional[JobEnvironment] = None, profile: str = PROFILE,
                  image: str = IMAGE, take_over: Optional[bool] = None, cpu_profile: Optional[str] = None,
-                 cpu_image: Optional[str] = None, **_ignored):
+                 cpu_image: Optional[str] = None, idle_stop: Optional[str] = None, **_ignored):
         self.name = name
         self.workdir = (workdir or site.require(*self.WORKDIR_VARS, hint=self.CONFIG_HINT)).rstrip("/")
         self.shared_prefix = shared_prefix or site.require(*self.SHARED_PREFIX_VARS, hint=self.CONFIG_HINT)
@@ -193,8 +198,13 @@ class EAFEndpoint:
         self.profile, self.image = profile, image
         self.cpu_profile = cpu_profile or self._first(self.CPU_PROFILE_VARS) or CPU_PROFILE
         self.cpu_image = cpu_image or self._first(self.CPU_IMAGE_VARS) or CPU_IMAGE
+        self.idle_stop = idle_stop or self._first(self.IDLE_STOP_VARS) or "watcher"
+        if self.idle_stop not in ("watcher", "inline"):
+            raise EndpointError(f"eaf: idle_stop must be 'watcher' or 'inline', not {self.idle_stop!r}")
         self.env = environment or DEFAULT_ENVIRONMENT
         self.state = StateDir(Path(state_dir).expanduser() if state_dir is not None else site.state_dir(name))
+        # inline: a stop is due once the linger has passed (also after a restart, if a server of ours may still run)
+        self._stop_pending = self.idle_stop == "inline" and self._owned_file.exists()
         self.hub = hub_client or HubClient(hub or site.setting("HEPEP_EAF_HUB", HUB),
                                            token_file or self._first(self.TOKEN_VARS) or "")
         self.start_timeout_s, self.poll_s = start_timeout_s, poll_s
@@ -559,8 +569,30 @@ class EAFEndpoint:
             return True
         ends = [r.resources.get("ended_at", 0.0) for r in self._records()]
         if self.linger_s > 0 and ends and self.clock() - max(ends) < self.linger_s:
-            self._spawn_watcher()
+            if self.idle_stop == "inline":
+                self._stop_pending = True               # tick() stops it once the linger has passed
+            else:
+                self._spawn_watcher()
         return False
+
+    def tick(self) -> bool:
+        """For a caller that keeps running (idle_stop="inline"): call this regularly, every few seconds to a minute.
+        Stops the endpoint's own server once nothing runs or waits and linger_s have passed since the last job ended.
+        Cheap when nothing is due (no hub call). True if a stop was sent."""
+        if not self._stop_pending:
+            return False
+        with self._lock():
+            if self._running_job() or self._queue():
+                self._stop_pending = False              # work arrived: its end schedules the next stop
+                return False
+            if self.stop_idle(linger=True):
+                self._stop_pending = False
+                return True
+            ends = [r.resources.get("ended_at", 0.0) for r in self._records()]
+            if ends and self.clock() - max(ends) < self.linger_s:
+                return False                            # still inside the linger
+            self._stop_pending = False                  # no server, or not ours: nothing to do
+            return False
 
     def _watcher_argv(self) -> List[str]:
         import sys

@@ -112,7 +112,9 @@ A job that asks for no GPU (`gpus=0`) runs on a CPU server, a GPU job on a MIG s
 server that is already up. `Resources(gpus=1, gpu_type="1g.10gb")` asks for exactly that slice. One job runs at a time on the user's single server; later submits queue and launch on
 later `status` calls. When a `status` call (or `after_results`) sees the last job end, the server is stopped once
 `linger_s` has passed: at once if it already has, otherwise by a detached `stop-idle --wait` watcher, so a caller
-that stops polling does not leave the server running.
+that stops polling does not leave the server running. A caller that keeps running (a server) sets
+`idle_stop="inline"` (`HEPEP_EAF_IDLE_STOP=inline`) and calls `ep.tick()` regularly instead: the stop then happens in
+its own process, and no watcher is started.
 Only a server the endpoint started itself is ever stopped: a server the user started by hand (notebooks open) is
 used for jobs but left running. `python -m hependpoints.eaf {server,jobs,stop-idle}` inspects or stops the server;
 `stop-idle --force` stops it whoever started it.

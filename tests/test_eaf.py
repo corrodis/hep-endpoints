@@ -496,3 +496,52 @@ def test_a_slice_started_by_hand_of_another_size_refuses_the_job(tmp_path):
         ep.submit("s", "true\n", Resources(gpus=1, gpu_type="1g.10gb", minutes=5))
     ep.submit("t", "true\n", Resources(gpus=1, gpu_type="2g.20gb", minutes=5))
     assert hub.starts == [] and hub.stops == 0
+
+
+def test_inline_idle_stop_needs_no_watcher(tmp_path, watchers):
+    hub = FakeHub(run=False)
+    ep, clock = make(tmp_path, hub, linger_s=120, idle_stop="inline")
+    assert not ep.tick()                                                           # nothing due, no hub call
+    ep.submit("j", "true\n", Resources(minutes=5))
+    (ep._dir("j") / "job.pid").write_text("1"); (ep._dir("j") / "job.done").write_text("exit=0\n")
+    assert ep.status("j").state == "completed" and watchers == []                  # no detached process
+    clock.t += 60
+    assert not ep.tick() and hub.srv is not None                                   # inside the linger
+    clock.t += 61
+    assert ep.tick() and hub.srv is None and hub.stops == 1
+    assert not ep.tick() and hub.stops == 1
+
+
+def test_inline_idle_stop_after_a_restart_and_with_new_work(tmp_path, watchers):
+    hub = FakeHub(run=False)
+    ep, clock = make(tmp_path, hub, linger_s=120, idle_stop="inline")
+    ep.submit("a", "true\n", Resources(minutes=5))
+    (ep._dir("a") / "job.pid").write_text("1"); (ep._dir("a") / "job.done").write_text("exit=0\n")
+    assert ep.status("a").state == "completed"
+    again = EAFEndpoint(workdir=ep.workdir, state_dir=ep.state.root, hub_client=hub, clock=clock, sleep=clock.sleep,
+                        shared_prefix=str(tmp_path), linger_s=120, idle_stop="inline")      # the caller restarted
+    clock.t += 30
+    again.submit("b", "true\n", Resources(minutes=5))                             # work arrived in the linger
+    assert not again.tick() and hub.srv is not None and hub.starts == ["cpu"]       # reused, not stopped
+    (ep._dir("b") / "job.pid").write_text("2"); (ep._dir("b") / "job.done").write_text("exit=0\n")
+    assert again.status("b").state == "completed"
+    clock.t += 121
+    assert again.tick() and hub.srv is None
+
+
+def test_inline_idle_stop_leaves_a_server_started_by_hand(tmp_path, watchers):
+    hub = FakeHub(run=False)
+    by_hand(hub)
+    ep, clock = make(tmp_path, hub, linger_s=10, idle_stop="inline")
+    ep.submit("h", "true\n", Resources(minutes=5))
+    (ep._dir("h") / "job.pid").write_text("1"); (ep._dir("h") / "job.done").write_text("exit=0\n")
+    assert ep.status("h").state == "completed"
+    clock.t += 11
+    assert not ep.tick() and hub.srv is not None and not ep._stop_pending
+
+
+def test_idle_stop_setting(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEPEP_EAF_IDLE_STOP", "inline")
+    assert make(tmp_path, FakeHub())[0].idle_stop == "inline"
+    with pytest.raises(EndpointError, match="idle_stop"):
+        make(tmp_path / "b", FakeHub(), idle_stop="cron")
