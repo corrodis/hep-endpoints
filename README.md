@@ -155,7 +155,8 @@ job layout and what has been run against a real schedd: [docs/jobsub.md](docs/jo
 
 `hependpoints.iri` (extra `iri`) is a per-user service that speaks the IRI Facility API (v1 and v2) and runs its jobs
 through an endpoint, today the EAF: `hepep-iri`, then any IRI client talks to `http://127.0.0.1:8460/api/v1` or
-`/api/v2`. See
+`/api/v2`. In agent mode (`hepep-iri --agent`) every job runs in an Apptainer container that sees only a workspace
+and read-only software, for clients such as AI agents that should not act with all of the user's rights. See
 [docs/iri.md](docs/iri.md).
 
 ## Plugging in an experiment

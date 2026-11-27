@@ -1,5 +1,12 @@
-"""Running a SIF image inside a grid job that is itself a container (nested Apptainer), on workers with or without
-/dev/fuse.
+"""Apptainer for jobs: a contained job (Containment), and a SIF image inside a grid job that is itself a container
+(nested Apptainer), on workers with or without /dev/fuse.
+
+Containment describes a job that sees only what is bound into its container: its own folder, read-only software
+(/cvmfs) and whatever else is listed, but not the user's home, other storage or the environment of the process that
+starts it (``--containall``). The backends only wrap their job command with ``Containment.argv``; the policy (which
+jobs must be contained, what they may bind) belongs to the caller. Where a new /proc cannot be mounted (inside a
+container such as an EAF server), ``mount_proc=False`` leaves the job without /proc: binding the outer /proc instead
+would show the environments of the user's other processes, which can hold tokens.
 
 A grid job that ships its own image runs it with the Apptainer of the worker (for FNAL grid workers the OSG build on
 /cvmfs, which runs unprivileged inside the job's container). Mounting a SIF file needs FUSE (squashfuse); many grid
@@ -13,6 +20,55 @@ names what to pass to ``apptainer exec`` and the mode variable says ``sif`` or `
 only the job's own variables; all names and paths are arguments.
 """
 from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from typing import List, Sequence, Tuple
+
+#: OSG's build on /cvmfs: runs unprivileged on hosts and inside containers that allow user namespaces.
+DEFAULT_APPTAINER = "/cvmfs/oasis.opensciencegrid.org/mis/apptainer/current/bin/apptainer"
+
+
+@dataclass(frozen=True)
+class Containment:
+    """How a job is contained: ``argv(command, home, tmp)`` is the command line that runs `command` in `image`, with
+    `rw` bound read-write and `ro` read-only, each at its own path, `home` as the job's home and working directory,
+    `tmp` as its /tmp, and nothing else of the host. `env` holds the only variables the job gets from outside;
+    `gpu` adds ``--nv``."""
+    image: str
+    apptainer: str = DEFAULT_APPTAINER
+    rw: Tuple[str, ...] = ()
+    ro: Tuple[str, ...] = ()
+    env: Tuple[Tuple[str, str], ...] = ()
+    mount_proc: bool = True
+    gpu: bool = False
+
+    def argv(self, command: Sequence[str], home: str, tmp: str) -> List[str]:
+        a = [self.apptainer, "exec", "--containall"]
+        if not self.mount_proc:
+            a += ["--no-mount", "proc"]
+        a += ["--home", home, "--pwd", home, "--bind", f"{tmp}:/tmp"]
+        for p in self.rw:
+            a += ["--bind", f"{p}:{p}"]
+        for p in self.ro:
+            a += ["--bind", f"{p}:{p}:ro"]
+        for k, v in self.env:
+            a += ["--env", f"{k}={v}"]
+        if self.gpu:
+            a.append("--nv")
+        return a + [self.image, *command]
+
+    def but(self, **changes) -> "Containment":
+        return replace(self, **changes)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["rw"], d["ro"], d["env"] = list(self.rw), list(self.ro), [list(kv) for kv in self.env]
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Containment":
+        return cls(**{**d, "rw": tuple(d.get("rw", ())), "ro": tuple(d.get("ro", ())),
+                      "env": tuple(tuple(kv) for kv in d.get("env", ()))})
 
 
 def sandbox_fallback(apptainer: str = '"$APPT"', sif: str = '"$W/img.sif"', sandbox: str = '"$W/img"',

@@ -128,7 +128,8 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
             b = base(request)
             return linked({"id": "hepep-iri", "name": cfg.facility_name, "short_name": "hepep-iri",
                     "description": "An IRI Facility API that the user runs for themself in front of hep-endpoints. Not "
-                                   "a service of the site.",
+                                   "a service of the site." + (" Agent mode: every job runs in a container that sees "
+                                   "only the agent workspace and read-only software." if cfg.agent else ""),
                     "organization_name": cfg.organization, "last_modified": started,
                     "self_uri": f"{b}/facility", "site_uris": [f"{b}/facility/sites/local"]})
 

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from .. import EndpointError, JobStatus, Resources
+from ..apptainer import Containment
 from .resources import ComputeResource
 
 FINAL = ("completed", "failed", "canceled")
@@ -72,21 +73,52 @@ def ignored(spec: dict, project: str = "") -> List[str]:
     return notes
 
 
-def plan(resource: ComputeResource, spec: dict) -> tuple:
-    """(bash script, Resources) for an IRI job description on `resource`; SpecError for what cannot be served."""
+PATH_KEYS = ("directory", "stdin_path", "stdout_path", "stderr_path", "pre_launch", "post_launch")
+
+
+def inside(path: str, top: Path) -> bool:
+    real, top = Path(os.path.realpath(path)), Path(os.path.realpath(top))
+    return real == top or top in real.parents
+
+
+def plan(resource: ComputeResource, spec: dict, workspace: Optional[Path] = None,
+         image: Optional[str] = None) -> tuple:
+    """(bash script, Resources) for an IRI job description on `resource`; SpecError for what cannot be served.
+
+    With a `workspace` (agent mode) the job runs contained: its directory is required, and it and every other path
+    must lie in the workspace, the only storage its container sees; output not sent elsewhere goes to stdout.txt and
+    stderr.txt in the directory. A `container` may only name the configured `image` and bring no volume mounts."""
     exe = spec.get("executable")
     if not exe:
         raise SpecError("the job needs an executable")
     attrs = spec.get("attributes") or {}
-    for key, why in (("container", "jobs run in the server's own image"),
-                     ("reservation_id", "there are no reservations")):
-        if attrs.get(key) or spec.get(key):
-            raise SpecError(f"{key} is not supported: {why}")
+    container = spec.get("container") or attrs.get("container")
+    if container:
+        if workspace is None:
+            raise SpecError("container is not supported: jobs run in the server's own image")
+        if not isinstance(container, dict):
+            raise SpecError("container must be an object with an image")
+        if container.get("volume_mounts"):
+            raise SpecError("container: no volume mounts; an agent job sees its workspace only")
+        wanted = container.get("image")
+        if wanted not in (None, "", image, os.path.basename(str(image or "")).rstrip("/")):
+            raise SpecError(f"container image {wanted!r} is not offered; leave it out or name "
+                            f"{os.path.basename(str(image or ''))!r}")
+    if attrs.get("reservation_id") or spec.get("reservation_id"):
+        raise SpecError("reservation_id is not supported: there are no reservations")
+    if workspace is not None:
+        if not spec.get("directory"):
+            raise SpecError("an agent job needs a directory, inside the workspace")
+        spec = {**spec, "stdout_path": spec.get("stdout_path") or os.path.join(spec["directory"], "stdout.txt"),
+                "stderr_path": spec.get("stderr_path") or os.path.join(spec["directory"], "stderr.txt")}
     if spec.get("launcher") not in (None, "", "single"):
         raise SpecError("only the launcher 'single' is supported: a job is one process on one server")
-    for key in ("directory", "stdin_path", "stdout_path", "stderr_path", "pre_launch", "post_launch"):
+    for key in PATH_KEYS:
         if spec.get(key) and not os.path.isabs(spec[key]):
             raise SpecError(f"{key} must be an absolute path")
+        if workspace is not None and spec.get(key) and not inside(spec[key], workspace):
+            raise SpecError(f"{key} {spec[key]} is outside the workspace {workspace}, the only storage an agent job "
+                            "sees")
     if resource.shared_fs and spec.get("directory") and not os.path.isdir(spec["directory"]):
         raise SpecError(f"the directory {spec['directory']} does not exist")
 
@@ -130,9 +162,13 @@ def plan(resource: ComputeResource, spec: dict) -> tuple:
 
 class JobStore:
     def __init__(self, resources: List[ComputeResource], jobs_dir: Path, poll_s: float = 10.0,
-                 clock: Callable[[], float] = time.time, project: str = ""):
+                 clock: Callable[[], float] = time.time, project: str = "", contain: Optional[Containment] = None,
+                 workspace: Optional[Path] = None):
         self.resources: Dict[str, ComputeResource] = {r.id: r for r in resources}
         self.project = project
+        self.contain, self.workspace = contain, workspace     # agent mode: every job contained, in the workspace
+        if (contain is None) != (workspace is None):
+            raise ValueError("agent mode needs both a containment and a workspace")
         self.poll_s, self.clock = poll_s, clock
         self.dir = Path(jobs_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -172,7 +208,7 @@ class JobStore:
         resource = self.resources.get(resource_id)
         if resource is None:
             raise SpecError(f"{resource_id!r} is not a compute resource here; choose from {', '.join(self.resources)}")
-        script, resources = plan(resource, spec)
+        script, resources = plan(resource, spec, self.workspace, self.contain.image if self.contain else None)
         now = self.clock()
         notes = ignored(spec, self.project)
         job = Job(id="j" + uuid.uuid4().hex[:12], resource_id=resource_id, spec=spec, script=script,
@@ -233,7 +269,8 @@ class JobStore:
             return self._set(job, "canceled", "canceled before it was launched")
         if not job.handed:
             self._set(job, "queued", "launching (a server is started if none runs)")
-            rec = ep.submit(job.id, job.script, Resources(**job.resources))
+            extra = {"contain": self.contain} if self.contain is not None else {}
+            rec = ep.submit(job.id, job.script, Resources(**job.resources), **extra)
             with self._lock:
                 job.handed = True
                 job.meta["log"] = str(Path(rec.remote_dir) / "job.log")

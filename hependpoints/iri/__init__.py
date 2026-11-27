@@ -26,6 +26,8 @@ Settings (environment, or a preset, see hependpoints.site):
   HEPEP_IRI_ORGANIZATION   the organization reported (default empty)
   HEPEP_IRI_POLL_S         how often unfinished jobs are checked (default 10)
   HEPEP_IRI_ACCESS_LOG     1: also log every HTTP request (default off: the log shows jobs and server actions)
+  HEPEP_IRI_AGENT_*, HEPEP_CONTAIN_*   agent mode (hepep-iri --agent): contained jobs, a workspace, its own token;
+                           see hependpoints.iri.agent and docs/iri.md
 
 The job table lives in <HEPEP_STATE_DIR>/iri. Run it with ``python -m hependpoints.iri`` or ``hepep-iri`` (needs the
 extra ``iri``: fastapi, uvicorn, python-multipart). See docs/iri.md.

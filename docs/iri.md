@@ -117,6 +117,49 @@ Environment variables or lines of a preset (`HEPEP_PRESET`, see the README):
 
 State: `<HEPEP_STATE_DIR>/iri/jobs` (job table) and `<HEPEP_STATE_DIR>/iri/eaf` (endpoint records).
 
+## Agent mode
+
+A job runs as the user and sees what the user can: on the EAF that is the experiment storage every server mounts, the user's EAF
+home (`.ssh`, credentials of other tools) and their interactive home over NFS. Whoever holds the token can therefore
+read and change all of it through a job script. For an AI agent, or any client that should not have that reach,
+start the service in agent mode:
+
+```bash
+hepep-iri prepare          # once: workspace, agent token, image, Spack cache
+hepep-iri --agent          # listens on port 8461 (HEPEP_IRI_AGENT_PORT)
+```
+
+In agent mode
+
+- every job runs in an Apptainer container (`--containall`) that sees the agent workspace
+  (`HEPEP_IRI_AGENT_WORKSPACE`, read-write), `/cvmfs` and the Spack cache (read-only), and nothing else: no home
+  directory, no other storage, no variables of the service; the job's directory and every path in its description
+  must lie in the workspace, and output not sent elsewhere goes to `stdout.txt`/`stderr.txt` in its directory;
+- the filesystem calls serve the workspace only;
+- the bearer token is the agent token (`HEPEP_IRI_AGENT_TOKEN_FILE`, made by `prepare`), never the EAF hub token,
+  which stays with the service;
+- a job may name the configured image in `container` (or leave it out); other images and volume mounts are refused;
+- GPU jobs get `--nv`.
+
+The container starts without `/proc`: an EAF server refuses to mount a new one, and binding the server's own would
+show the environments of the user's other processes, which hold tokens. Python, the experiment setup and its
+executables were checked to run without it.
+
+What agent mode does not do: it does not block the network (unprivileged Apptainer cannot), so a job can send out what
+it can see, which is the workspace. Keep the agent token in the harness that makes the IRI calls, outside the agent's
+reach (not as a variable inside the agent's own sandbox). The normal service and the agent service share the user's
+one named server; run one of them at a time.
+
+| Variable | Meaning |
+|---|---|
+| `HEPEP_IRI_AGENT_WORKSPACE` | the one directory agent jobs and the filesystem calls use (required) |
+| `HEPEP_IRI_AGENT_TOKEN_FILE` | the agent token (default `<state root>/iri-agent/token`) |
+| `HEPEP_CONTAIN_IMAGE` | the image, an unpacked directory (the EAF cannot mount SIF files) |
+| `HEPEP_CONTAIN_IMAGE_SOURCE` | what `prepare` builds the image from, e.g. `docker://...` |
+| `HEPEP_CONTAIN_APPTAINER` | apptainer (default: OSG's build on `/cvmfs`) |
+| `HEPEP_CONTAIN_RO` | read-only binds, `:`-separated (default `/cvmfs`) |
+| `HEPEP_CONTAIN_SPACK_CACHE`, `HEPEP_CONTAIN_SPACK_WARMUP` | a Spack cache bound read-only, and the shell line `prepare` fills it with (a fresh Spack home costs minutes on the EAF) |
+
 ## Limits
 
 - One job at a time; no containers, no multi-node jobs.

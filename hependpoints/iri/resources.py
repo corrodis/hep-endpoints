@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
+from ..apptainer import Containment
+
 
 @dataclass(frozen=True)
 class ComputeResource:
@@ -34,6 +36,7 @@ class Backend:
     check_token: Callable[[str], bool]    # True when the bearer token is the user's; may raise Unavailable
     alive: Optional[Callable[[], bool]] = None     # is the site up (for status/resources)
     notes: dict = field(default_factory=dict)
+    contain: Optional[Containment] = None           # agent mode: how every job is contained
 
 
 class Unavailable(Exception):

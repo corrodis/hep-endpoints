@@ -25,6 +25,9 @@ mount (under ``shared_prefix``), which that host reads directly: no transfer. Th
   and a live server is ``working``; no ``job.done`` and no server, or a job past its wall time, is ``failed``; a job
   waiting for the slice is ``working`` with ``JobStatus.queued`` set;
 * cancels by killing the job's process group (``job.pid``), not the server (a queued job is just dropped);
+* runs a job contained when ``submit`` is given a ``Containment`` (hependpoints.apptainer): its script, home and /tmp
+  then live in ``<workdir>/<handle>/box``, the only part of the job directory the container sees (the control files
+  job.pid, job.done and job.log stay outside it), and a GPU job gets ``--nv``;
 * stops the server when it falls idle: ``after_results`` and ``status`` stop it once no job runs or waits and
   ``linger_s`` (default 120 s) have passed since the last job ended; ``stop_idle`` does the same at once
   (``python -m hependpoints.eaf stop-idle``, or a cron). Inside the linger a detached watcher process waits it out
@@ -82,6 +85,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 from . import EndpointError, JobRecord, JobStatus, Resources, StateDir, site, spec_sha
+from .apptainer import Containment
 from .environment import DEFAULT as DEFAULT_ENVIRONMENT, JobEnvironment
 
 PROFILE = "fife-sl7-unpriv-gpu-a100"
@@ -406,16 +410,21 @@ class EAFEndpoint:
         t = _dt.datetime.fromisoformat(st.replace("Z", "+00:00")).timestamp()
         return self.clock() - t
 
-    def launch_line(self, d: Path, resources: Resources) -> str:
+    def launch_line(self, d: Path, resources: Resources, contain: Optional[Containment] = None) -> str:
         """The line typed into a server terminal: one detached process group (setsid), its leader's pid in job.pid
         for cancel, a watchdog for the wall time, and the exit code in job.done (143 on TERM, with a marker telling
-        a cancel from a timeout)."""
+        a cancel from a timeout). With `contain`, the job script runs in its container, which sees d/box."""
         q = {k: shlex.quote(str(d / k)) for k in ("job.sh", "job.log", "job.pid", "job.done", "timedout", "job.alive")}
         wall = max(1, int(resources.minutes)) * 60
+        run = f"bash {q['job.sh']}"
+        if contain is not None:
+            box = d / "box"
+            c = contain.but(rw=contain.rw + (str(box),), gpu=bool(resources.gpus))
+            run = shlex.join(c.argv(["bash", str(box / "job.sh")], home=str(box / "home"), tmp=str(box / "tmp")))
         inner = (f"trap 'echo exit=143 > {q['job.done']}; exit 143' TERM; echo $$ > {q['job.pid']}; "
                  f"( sleep {wall}; echo 1 > {q['timedout']}; kill -TERM -- -$$ ) & w=$!; "
                  f"( while :; do date +%s > {q['job.alive']}; sleep 60; done ) & hb=$!; "
-                 f"bash {q['job.sh']}; rc=$?; kill $w $hb 2>/dev/null; echo exit=$rc > {q['job.done']}")
+                 f"{run}; rc=$?; kill $w $hb 2>/dev/null; echo exit=$rc > {q['job.done']}")
         return f"setsid nohup bash -c {shlex.quote(inner)} > {q['job.log']} 2>&1 < /dev/null &"
 
     def header(self, d: Path) -> str:
@@ -450,11 +459,13 @@ class EAFEndpoint:
             raise EndpointError(f"eaf: wall time {resources.minutes} min exceeds the server lifetime "
                                 f"{self.max_age_s / 60:.0f} min")
 
-    def submit(self, handle: str, script: str, resources: Resources) -> JobRecord:
+    def submit(self, handle: str, script: str, resources: Resources,
+               contain: Optional[Containment] = None) -> JobRecord:
         with self._lock():
-            return self._submit(handle, script, resources)
+            return self._submit(handle, script, resources, contain)
 
-    def _submit(self, handle: str, script: str, resources: Resources) -> JobRecord:
+    def _submit(self, handle: str, script: str, resources: Resources,
+                contain: Optional[Containment] = None) -> JobRecord:
         sha = spec_sha(script, resources)
         old = self.state.get(handle)
         if old is not None:
@@ -465,8 +476,16 @@ class EAFEndpoint:
         d = self._dir(handle)
         (d / "out").mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
-        (d / "job.sh").write_text(self.header(d) + self.env.preamble + script)
+        if contain is None:
+            (d / "job.sh").write_text(self.header(d) + self.env.preamble + script)
+        else:                                       # the container sees box/ only, not the control files beside it
+            box = d / "box"
+            for sub in ("out", "home", "tmp"):
+                (box / sub).mkdir(parents=True, exist_ok=True)
+            (box / "job.sh").write_text(self.header(box) + self.env.preamble + script)
         rec = JobRecord(handle, sha, "", str(d), self.clock(), dict(resources.__dict__))
+        if contain is not None:
+            rec.resources["contain"] = contain.to_dict()
         if self._running_job() or self._queue():
             self.state.put(rec)                     # queued: launched by a later status call
             return rec
@@ -507,9 +526,11 @@ class EAFEndpoint:
             if age + 60 * res.minutes > self.max_age_s:
                 raise EndpointError(f"eaf: the server ({age / 60:.0f} min old) would reach its lifetime "
                                     f"{self.max_age_s / 60:.0f} min before a {res.minutes} min job ends; retry after it stops")
-        self.hub.send(self.launch_line(Path(rec.remote_dir), res))
-        log.info("job %s launched in server %s (%s)", rec.handle, self._label(),
-                 slice_of(s.get("user_options")) or kind_of(s))
+        contain = rec.resources.get("contain")
+        self.hub.send(self.launch_line(Path(rec.remote_dir), res,
+                                       Containment.from_dict(contain) if contain else None))
+        log.info("job %s launched in server %s (%s)%s", rec.handle, self._label(),
+                 slice_of(s.get("user_options")) or kind_of(s), ", contained" if contain else "")
         rec.resources.update(slice=slice_of(s.get("user_options")), server=kind_of(s), launched_at=self.clock())
         self.state.put(rec)
 

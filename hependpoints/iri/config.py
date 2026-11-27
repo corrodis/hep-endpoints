@@ -21,19 +21,44 @@ class Settings:
     user: str = ""
     poll_s: float = 10.0
     access_log: bool = False                # one log line per HTTP request (a polling client makes many)
-    state_dir: Optional[Path] = None        # default: <state root>/iri
+    state_dir: Optional[Path] = None        # default: <state root>/iri (agent mode: <state root>/iri-agent)
+    # Agent mode (hepep-iri --agent): every job runs contained, the filesystem calls serve the workspace only, and
+    # the bearer token is the one in agent_token_file, not the EAF hub token.
+    agent: bool = False
+    agent_workspace: Optional[Path] = None
+    agent_token_file: Optional[Path] = None
+
+    @property
+    def state(self) -> Path:
+        return self.state_dir or site.state_dir("iri-agent" if self.agent else "iri")
 
     @property
     def jobs_dir(self) -> Path:
-        return (self.state_dir or site.state_dir("iri")) / "jobs"
+        return self.state / "jobs"
 
 
-def from_env() -> Settings:
+def _path(name: str, default: Optional[Path]) -> Optional[Path]:
+    value = site.setting(name)
+    p = Path(value).expanduser() if value else default
+    if p is not None and not p.is_absolute():
+        raise site.SiteConfigError(f"{name}: {p} is not an absolute path")
+    return p
+
+
+def from_env(agent: bool = False) -> Settings:
     roots = tuple(Path(p).expanduser() for p in (site.setting("HEPEP_IRI_ROOTS") or "").split(":") if p.strip())
     for r in roots:
         if not r.is_absolute():
             raise site.SiteConfigError(f"HEPEP_IRI_ROOTS: {r} is not an absolute path")
-    port = site.number("HEPEP_IRI_PORT", 8460)
+    port = site.number("HEPEP_IRI_AGENT_PORT" if agent else "HEPEP_IRI_PORT", 8461 if agent else 8460)
+    workspace = token_file = None
+    if agent:
+        workspace = _path("HEPEP_IRI_AGENT_WORKSPACE", None)
+        if workspace is None:
+            raise site.SiteConfigError("agent mode needs HEPEP_IRI_AGENT_WORKSPACE, the one directory agent jobs and "
+                                       "the filesystem calls may use")
+        token_file = _path("HEPEP_IRI_AGENT_TOKEN_FILE", site.state_dir("iri-agent") / "token")
+        roots = (workspace,)
     return Settings(
         backend=site.setting("HEPEP_IRI_BACKEND", "eaf"),
         host=site.setting("HEPEP_IRI_HOST", "127.0.0.1"),
@@ -45,4 +70,5 @@ def from_env() -> Settings:
         user=getpass.getuser(),
         poll_s=site.number("HEPEP_IRI_POLL_S", 10.0),
         access_log=(site.setting("HEPEP_IRI_ACCESS_LOG") or "").lower() in ("1", "true", "yes"),
+        agent=agent, agent_workspace=workspace, agent_token_file=token_file,
     )
