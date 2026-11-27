@@ -62,11 +62,9 @@ a retry of the same request reconciles (finds the job by its token) and never su
 
 ### Presets
 
-`HEPEP_PRESET=<name>` loads `hependpoints/presets/<name>.env` (or a file given by path): `HEPEP_*=value` lines with the
-defaults of a site or an experiment, `$USER` and `$HOME` filled in. A variable set in the environment overrides the
-preset. `example.env` is the template; [hependpoints/presets/README.md](hependpoints/presets/README.md) says how to add
-one. Job records default to `~/.hependpoints`; the package warns when they land in the home directory, and a preset
-or `HEPEP_STATE_DIR` moves them.
+`HEPEP_PRESET=<name>` loads the defaults of a site or an experiment from `hependpoints/presets/<name>.env`; a variable
+set in the environment wins. How to add one: [hependpoints/presets/README.md](hependpoints/presets/README.md). Job
+records default to `~/.hependpoints` (with a warning); a preset or `HEPEP_STATE_DIR` moves them.
 
 ### `slurm_ssh`
 
@@ -118,16 +116,13 @@ dependency lines are part of the job file, so they are part of the request's ide
 | `launch_wait_s` | `HEPEP_EAF_LAUNCH_WAIT_S` | 0 (default): a submit that gets no server raises; > 0: the job waits as queued with the reason (retried each minute) and fails after this many seconds |
 | `take_over` | `HEPEP_EAF_TAKE_OVER` | `1`: also stop servers this endpoint did not start (default off) |
 
-A job that asks for no GPU (`gpus=0`) runs on a CPU server, a GPU job on a MIG slice; a CPU job also runs on a GPU
-server that is already up. `Resources(gpus=1, gpu_type="1g.10gb")` asks for exactly that slice. One job runs at a time on the user's single server; later submits queue and launch on
-later `status` calls. When a `status` call (or `after_results`) sees the last job end, the server is stopped once
-`linger_s` has passed: at once if it already has, otherwise by a detached `stop-idle --wait` watcher, so a caller
-that stops polling does not leave the server running. A caller that keeps running (a server) sets
-`idle_stop="inline"` (`HEPEP_EAF_IDLE_STOP=inline`) and calls `ep.tick()` regularly instead: the stop then happens in
-its own process, and no watcher is started.
-Only a server the endpoint started itself is ever stopped: a server the user started by hand (notebooks open) is
-used for jobs but left running. `python -m hependpoints.eaf {server,jobs,stop-idle}` inspects or stops the server;
-`stop-idle --force` stops it whoever started it.
+A job with `gpus=0` runs on a CPU server (or on a GPU server already up), a GPU job on a MIG slice;
+`gpu_type="1g.10gb"` asks for exactly that slice. One job runs at a time; later submits queue and launch on later
+`status` calls. After the last job the server is stopped once `linger_s` has passed, by a detached `stop-idle --wait`
+watcher, or, with `idle_stop="inline"` (`HEPEP_EAF_IDLE_STOP`), by the caller's own regular `ep.tick()` calls (for a
+long-running service). Only a server the endpoint started is stopped; one the user started by hand is used but left
+running. `python -m hependpoints.eaf {server,jobs,stop-idle}` inspects or stops the server (`stop-idle --force`: whoever
+started it).
 
 ### `jobsub`
 
