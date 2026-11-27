@@ -93,14 +93,17 @@ def main():
         "stdout_path": f"{where}/stdout.txt", "stderr_path": f"{where}/stderr.txt",
         "resources": {"node_count": 1}, "attributes": {"duration": 600}})
     print("job", job["id"], flush=True)
-    last, active_at, cancelled = None, None, False
+    last, active_at, cancelled, said = None, None, False, time.time()
     while True:
         status = call("GET", f"compute/status/{resource}/{job['id']}")["status"]
         now = (status["state"], status["message"])
         if now != last:
             print(f"  {time.strftime('%T')} {status['state']}" + (f": {status['message']}" if status["message"] else ""),
                   flush=True)
-            last = now
+            last, since, said = now, time.time(), time.time()
+        elif time.time() - said >= 60:                  # nothing new: say so once a minute
+            print(f"  {time.strftime('%T')} still {status['state']} ({(time.time() - since) / 60:.0f} min)", flush=True)
+            said = time.time()
         if status["state"] == "active" and active_at is None:
             active_at = time.time()
         if a.cancel_after is not None and active_at and not cancelled and time.time() - active_at > a.cancel_after:
