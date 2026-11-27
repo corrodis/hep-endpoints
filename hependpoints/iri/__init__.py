@@ -1,4 +1,4 @@
-"""An IRI Facility API (v1) in front of hep-endpoints: a small per-user service that lets an IRI client run jobs on
+"""An IRI Facility API (v1 at /api/v1, v2 at /api/v2) in front of hep-endpoints: a small per-user service that lets an IRI client run jobs on
 an endpoint the way it runs them at a DOE facility (same calls, another address).
 
 The service runs as the user, on the machine where the user works, and listens on localhost by default. It speaks
@@ -32,3 +32,4 @@ extra ``iri``: fastapi, uvicorn, python-multipart). See docs/iri.md.
 """
 
 PREFIX = "/api/v1"
+VERSIONS = ("v1", "v2")                 # each served at /api/<version>

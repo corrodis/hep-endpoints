@@ -379,15 +379,14 @@ OPEN = {"facility", "facility/sites", "facility/sites/{site_id}", "status/resour
 def test_every_call_but_the_open_ones_needs_the_token(svc):
     """Walks every route of the app, so that a call added later without the token check fails here."""
     checked = 0
-    for route in svc.http.app.routes:
-        path = getattr(route, "path", "")
-        if not path.startswith(PREFIX + "/"):
-            continue
-        rel = path[len(PREFIX) + 1:]
+    routes = [(mount.path, r) for mount in svc.http.app.routes for r in getattr(mount, "routes", ())]
+    assert {m for m, _ in routes} == {"/api/v1", "/api/v2"}
+    for mount, route in routes:
+        rel = route.path.lstrip("/")
         for method in sorted(getattr(route, "methods", ()) or ()):
             if method == "HEAD":
                 continue
-            url = svc.url(rel.replace("{", "").replace("}", ""))
+            url = mount + "/" + rel.replace("{", "").replace("}", "")
             for headers in ({}, {"Authorization": "Bearer wrong"}):
                 r = svc.http.request(method, url, headers=headers, params={"path": str(svc.work)},
                                      json={"path": str(svc.work), "target_path": str(svc.work / "x"),
@@ -397,7 +396,7 @@ def test_every_call_but_the_open_ones_needs_the_token(svc):
                 else:
                     assert r.status_code == 401, (method, rel, r.status_code)
             checked += rel not in OPEN
-    assert checked >= 30                                                      # the walk did find the calls
+    assert checked >= 60                                                      # the walk did find the calls
     assert sorted(p.name for p in svc.work.iterdir()) == ["jobs"]             # and nothing was done without it
 
 
@@ -490,3 +489,69 @@ def test_rm_is_careful(svc, tmp_path, caplog):
     assert (outside / "keep.txt").read_text() == "keep"
     assert not (w / "link").exists() and not (w / "dir").exists() and w.is_dir()
     assert sum("filesystem rm" in r.message for r in caplog.records) == 2
+
+
+def v2(svc, method, path, **kw):
+    return svc.http.request(method, f"/api/v2/{path}", headers=AUTH, **kw)
+
+
+def v2_output(svc, response):
+    assert response.status_code in (200, 201), response.text
+    task = v2(svc, "GET", f"task/{response.json()['task_id']}").json()
+    assert task["status"] == "completed", task
+    assert response.json()["task_uri"].startswith("http://testserver/api/v2/task/")
+    return task["result"]["output"]
+
+
+def test_v2_a_job_the_way_a_v2_client_runs_it(svc):
+    """The calls a v2 client makes (beamkit's, against NERSC): whoami, POST filesystem/resources, mkdir, POST ls,
+    upload, submit, status, POST download."""
+    assert v2(svc, "GET", "account/whoami").json() == {"username": "u"}
+    [fs] = v2(svc, "POST", "filesystem/resources", json={}).json()
+    assert fs["id"] == "eaf-storage" and fs["_links"]["self"]["href"].endswith("/api/v2/status/resources/eaf-storage")
+    d = svc.work / "v2run"
+    v2_output(svc, v2(svc, "POST", "filesystem/mkdir/eaf-storage", json={"path": str(d)}))
+    r = v2(svc, "POST", "filesystem/upload/eaf-storage", params={"path": str(d / "run.sh")},
+           files={"file": ("run.sh", b"echo v2 > result.txt\n", "application/octet-stream")})
+    v2_output(svc, r)
+    assert [e["name"] for e in v2_output(svc, v2(svc, "POST", "filesystem/ls/eaf-storage", json={"path": str(d)}))] \
+        == ["run.sh"]
+    job = v2(svc, "POST", "compute/job/eaf-cpu", json=spec(d)).json()
+    status = svc.run(job["id"])                                              # the job table is shared by v1 and v2
+    assert status["state"] == "completed"
+    assert v2(svc, "GET", f"compute/status/eaf-cpu/{job['id']}", params={"include_spec": "false"}).json()[
+        "status"]["state"] == "completed"
+    assert v2_output(svc, v2(svc, "POST", "filesystem/download/eaf-storage",
+                             json={"path": str(d / "result.txt")})) == "v2\n"
+
+
+def test_v2_reads_take_a_body_and_the_v1_forms_say_so(svc):
+    f = svc.work / "f.txt"
+    f.write_text("".join(f"{i}\n" for i in range(5)))
+    body = {"path": str(f)}
+    out = lambda call, **extra: v2_output(svc, v2(svc, "POST", f"filesystem/{call}/eaf-storage", json={**body, **extra}))
+    assert out("head", lines=2)["content"] == "0\n1\n"
+    assert out("tail", bytes=2)["content"] == "4\n"
+    assert out("tail", lines=2, skipHeading=True)["content"] == "2\n3\n4\n"
+    assert out("view", size=0)["content"].startswith("0\n")                  # size 0: as much as allowed
+    assert out("stat")["size"] == f.stat().st_size and len(out("checksum")["checksum"]) == 64
+    assert "text" in out("file").lower()
+    assert out("rm").endswith("removed") and not f.exists()
+    r = v2(svc, "GET", "filesystem/ls/eaf-storage", params={"path": str(svc.work)})
+    assert r.status_code == 405 and r.headers["content-type"] == "application/problem+json"
+    assert v2(svc, "POST", "filesystem/chmod/eaf-storage", json={"path": str(svc.work), "mode": "700"}).status_code == 501
+    assert svc.get("account/whoami").status_code == 404                     # v2 only
+    assert svc.http.post(svc.url("filesystem/resources")).status_code == 405  # v1 lists them with GET
+
+
+def test_v2_status_objects_link_to_themselves_and_storage_is_described(svc):
+    get = lambda p: svc.http.get(f"/api/v2/{p}").json()
+    for obj in (get("facility"), get("facility/sites/local"), *get("status/resources")):
+        assert obj["_links"]["self"]["href"] == obj["self_uri"] and "/api/v2/" in obj["self_uri"]
+    assert "_links" not in svc.http.get(svc.url("facility")).json()          # v1 objects stay as they were
+    [loc] = v2(svc, "GET", "storage/locations/eaf-storage").json()
+    assert loc["path"] == str(svc.work.resolve()) and loc["access"]["write"] and loc["logical_name"] == "project"
+    assert v2(svc, "GET", "storage/locations/eaf-storage", params={"logicalpath": "scratch"}).json() == []
+    assert v2(svc, "GET", "storage/access-endpoints/eaf-storage").json() == []
+    assert v2(svc, "GET", "storage/locations/eaf-cpu").status_code == 404
+    assert svc.http.get("/api/v2/openapi.json").json()["info"]["title"].endswith("(IRI v2)")

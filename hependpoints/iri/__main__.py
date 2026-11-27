@@ -5,7 +5,7 @@ import logging
 import sys
 
 from .. import EndpointError, site
-from . import PREFIX
+from . import VERSIONS
 from .config import from_env
 
 BACKENDS = {"eaf": "hependpoints.iri.eaf"}
@@ -41,7 +41,8 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="hepep-iri %(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S",
                         stream=sys.stdout, force=True)
     store.start()
-    print(f"hepep-iri: IRI v1 at http://{cfg.host}:{cfg.port}{PREFIX} for {cfg.user}; backend {cfg.backend}; files "
+    urls = ", ".join(f"http://{cfg.host}:{cfg.port}/api/{v}" for v in VERSIONS)
+    print(f"hepep-iri: IRI at {urls} for {cfg.user}; backend {cfg.backend}; files "
           f"under {', '.join(map(str, backend.storage.roots))}; job table in {cfg.jobs_dir}", flush=True)
     try:
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info", access_log=cfg.access_log)

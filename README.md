@@ -153,8 +153,9 @@ job layout and what has been run against a real schedd: [docs/jobsub.md](docs/jo
 
 ## An IRI service in front of an endpoint
 
-`hependpoints.iri` (extra `iri`) is a per-user service that speaks the IRI Facility API v1 and runs its jobs through an
-endpoint, today the EAF: `hepep-iri`, then any IRI client talks to `http://127.0.0.1:8460/api/v1`. See
+`hependpoints.iri` (extra `iri`) is a per-user service that speaks the IRI Facility API (v1 and v2) and runs its jobs
+through an endpoint, today the EAF: `hepep-iri`, then any IRI client talks to `http://127.0.0.1:8460/api/v1` or
+`/api/v2`. See
 [docs/iri.md](docs/iri.md).
 
 ## Plugging in an experiment

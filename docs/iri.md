@@ -1,7 +1,7 @@
 # The IRI service (`hependpoints.iri`)
 
-A per-user service on localhost that speaks the [IRI Facility API v1](https://github.com/doe-iri/iri-facility-api-docs)
-and runs the jobs through a hep-endpoints endpoint, so an IRI client runs a job here as it would at a DOE facility.
+A per-user service on localhost that speaks the [IRI Facility API](https://github.com/doe-iri/iri-facility-api-docs),
+v1 at `/api/v1` and v2 at `/api/v2`, and runs the jobs through a hep-endpoints endpoint, so an IRI client runs a job here as it would at a DOE facility.
 It is not a facility service of any site. The one backend today is the EAF; the IRI code uses only the endpoint
 interface, so others can be added.
 
@@ -23,7 +23,19 @@ Every call except the status group needs the token (see Login). Nothing leaves t
 following its links, and `cp`/`compress` with `dereference` refuse links that lead out; `extract` refuses members
 that would land outside the target. `rm` removes a file, a link (never what it points to) or a whole directory, never
 a root itself; each removal is in the service log. `download` gives a file of at most 5 MB as text, or as a
-`data:` URL when it is not text. Interactive documentation: `/api/v1/docs`.
+`data:` URL when it is not text. Interactive documentation: `/api/v1/docs`, `/api/v2/docs`.
+
+### v2
+
+v2 follows the 2.0.0 that NERSC serves (`api.iri.nersc.gov/api/v2/openapi.json`; the doe-iri repository has no
+v2 specification yet). It is the same service, sharing jobs and tasks, with these differences from v1:
+
+- the file reads `ls`, `view`, `head`, `tail`, `stat`, `file`, `checksum`, `download` and `rm`, and the listing
+  `filesystem/resources`, are POST with the arguments in a JSON body; the v1 forms answer 405;
+- `account/whoami` gives the user name;
+- `storage/locations/eaf-storage` describes the roots as the user's `project` space; `storage/access-endpoints` is
+  empty (no Globus, XRootD or S3 endpoint);
+- facility, sites and resources carry `_links` to themselves.
 
 ## EAF resources
 
