@@ -4,12 +4,15 @@
     IRI_TOKEN   the bearer token: the EAF hub token (read from the environment, never printed)
     IRI_URL     the service (default http://127.0.0.1:8460/api/v1)
 
-    python3 iri_hello_job.py <directory under the service's storage roots> [resource]
+    python3 iri_hello_job.py <directory under the service's storage roots> [resource] [--sleep S] [--cancel-after N]
 
-The resource is one of eaf-cpu (default), eaf-gpu, eaf-gpu-10gb, eaf-gpu-20gb, eaf-gpu-40gb.
+The resource is one of eaf-cpu (default), eaf-gpu, eaf-gpu-10gb, eaf-gpu-20gb, eaf-gpu-40gb. --sleep makes the job
+sleep S seconds before it ends; --cancel-after cancels it N seconds after it became active. While the service is
+unreachable (restarted), the script waits for it, for up to five minutes.
 
 Only the standard library is used, so that the calls are easy to read: this is what any IRI client does.
 """
+import argparse
 import json
 import os
 import sys
@@ -21,13 +24,27 @@ import uuid
 
 URL = os.environ.get("IRI_URL", "http://127.0.0.1:8460/api/v1").rstrip("/")
 SCRIPT = """\
-echo "host: $(hostname), cores: $(nproc)"
+echo "host: $(hostname), cores: $(nproc), started: $(date +%T)"
+echo "in: $(pwd)"; df -h . | tail -1
 command -v nvidia-smi >/dev/null && nvidia-smi -L
 python3 -c 'import json, platform; print(json.dumps({"python": platform.python_version(), "answer": 6 * 7}))' > results.json
 """
 
 
-def call(method, path, body=None, params=None, upload=None):
+def call(method, path, body=None, params=None, upload=None, patience_s=300):
+    """One request; waits while the service cannot be reached (it may be restarting)."""
+    t0 = time.time()
+    while True:
+        try:
+            return _call(method, path, body, params, upload)
+        except urllib.error.URLError as e:
+            if isinstance(e, urllib.error.HTTPError) or time.time() - t0 > patience_s:
+                raise
+            print(f"  (service unreachable: {e.reason}; waiting)", flush=True)
+            time.sleep(5)
+
+
+def _call(method, path, body=None, params=None, upload=None):
     url = f"{URL}/{path}" + ("?" + urllib.parse.urlencode(params) if params else "")
     headers = {"Authorization": "Bearer " + os.environ["IRI_TOKEN"], "Accept": "application/json"}
     data = None
@@ -58,31 +75,47 @@ def output(answer):
 
 
 def main():
-    if len(sys.argv) < 2 or "IRI_TOKEN" not in os.environ:
-        sys.exit(__doc__)
-    where, resource = os.path.abspath(sys.argv[1]), (sys.argv[2] if len(sys.argv) > 2 else "eaf-cpu")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("directory")
+    ap.add_argument("resource", nargs="?", default="eaf-cpu")
+    ap.add_argument("--sleep", type=int, default=0)
+    ap.add_argument("--cancel-after", type=float, default=None)
+    a = ap.parse_args()
+    if "IRI_TOKEN" not in os.environ:
+        sys.exit("set IRI_TOKEN")
+    where, resource = os.path.abspath(a.directory), a.resource
     for r in call("GET", "status/resources"):
         print(f"resource {r['id']:12} {r['resource_type']:8} {r['current_status']}")
     output(call("POST", "filesystem/mkdir/eaf-storage", body={"path": where, "parent": True}))
-    output(call("POST", "filesystem/upload/eaf-storage", params={"path": f"{where}/run.sh"}, upload=SCRIPT.encode()))
+    output(call("POST", "filesystem/upload/eaf-storage", params={"path": f"{where}/run.sh"}, upload=(SCRIPT + (f"sleep {a.sleep}\n" if a.sleep else "") + "echo ended: $(date +%T)\n").encode()))
     job = call("POST", f"compute/job/{resource}", body={
         "name": "hello", "executable": "/bin/bash", "arguments": ["run.sh"], "directory": where,
         "stdout_path": f"{where}/stdout.txt", "stderr_path": f"{where}/stderr.txt",
         "resources": {"node_count": 1}, "attributes": {"duration": 600}})
-    print("job", job["id"])
-    last = None
+    print("job", job["id"], flush=True)
+    last, active_at, cancelled = None, None, False
     while True:
         status = call("GET", f"compute/status/{resource}/{job['id']}")["status"]
         now = (status["state"], status["message"])
         if now != last:
-            print(f"  {status['state']}" + (f": {status['message']}" if status["message"] else ""))
+            print(f"  {time.strftime('%T')} {status['state']}" + (f": {status['message']}" if status["message"] else ""),
+                  flush=True)
             last = now
+        if status["state"] == "active" and active_at is None:
+            active_at = time.time()
+        if a.cancel_after is not None and active_at and not cancelled and time.time() - active_at > a.cancel_after:
+            call("DELETE", f"compute/cancel/{resource}/{job['id']}")
+            print(f"  {time.strftime('%T')} cancel sent", flush=True)
+            cancelled = True
         if status["state"] in ("completed", "failed", "canceled"):
             break
         time.sleep(3)
     for name in ("stdout.txt", "stderr.txt", "results.json"):
         print(f"--- {name}")
-        print(output(call("GET", "filesystem/view/eaf-storage", params={"path": f"{where}/{name}"}))["content"].rstrip())
+        answer = call("GET", "filesystem/view/eaf-storage", params={"path": f"{where}/{name}"})
+        task = call("GET", f"task/{answer['task_id']}")
+        print(task["result"]["output"]["content"].rstrip() if task["status"] == "completed" else "(none)")
+    print("exit code:", status.get("exit_code"))
     return 0 if status["state"] == "completed" else 1
 
 
