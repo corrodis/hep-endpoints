@@ -58,6 +58,20 @@ class Job:
                 "job_spec": self.spec if include_spec else None}
 
 
+def ignored(spec: dict, project: str = "") -> List[str]:
+    """What the job description asks for that has no meaning here: batch-system attributes (queue, account other than
+    the one project, scheduler options). The job runs anyway; the list goes into its meta_data and the log."""
+    attrs = spec.get("attributes") or {}
+    notes = []
+    if attrs.get("queue_name"):
+        notes.append(f"queue_name {attrs['queue_name']!r}: the resource chooses where the job runs")
+    if attrs.get("account") and attrs["account"] != project:
+        notes.append(f"account {attrs['account']!r}: not a project here (the one project is {project!r})")
+    if attrs.get("custom_attributes"):
+        notes.append(f"custom_attributes {', '.join(map(str, attrs['custom_attributes']))}: no scheduler options here")
+    return notes
+
+
 def plan(resource: ComputeResource, spec: dict) -> tuple:
     """(bash script, Resources) for an IRI job description on `resource`; SpecError for what cannot be served."""
     exe = spec.get("executable")
@@ -116,8 +130,9 @@ def plan(resource: ComputeResource, spec: dict) -> tuple:
 
 class JobStore:
     def __init__(self, resources: List[ComputeResource], jobs_dir: Path, poll_s: float = 10.0,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, project: str = ""):
         self.resources: Dict[str, ComputeResource] = {r.id: r for r in resources}
+        self.project = project
         self.poll_s, self.clock = poll_s, clock
         self.dir = Path(jobs_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -158,12 +173,14 @@ class JobStore:
             raise SpecError(f"{resource_id!r} is not a compute resource here; choose from {', '.join(self.resources)}")
         script, resources = plan(resource, spec)
         now = self.clock()
+        notes = ignored(spec, self.project)
         job = Job(id="j" + uuid.uuid4().hex[:12], resource_id=resource_id, spec=spec, script=script,
-                  resources=asdict(resources), created=now, time=now)
+                  resources=asdict(resources), created=now, time=now, meta={"ignored": notes} if notes else {})
         with self._lock:
             self.jobs[job.id] = job
             self._save(job)
-        log.info("job %s (%s): submitted, %s", job.id, resource_id, spec.get("name") or spec.get("executable"))
+        log.info("job %s (%s): submitted, %s%s", job.id, resource_id, spec.get("name") or spec.get("executable"),
+                 "; ignored: " + "; ".join(notes) if notes else "")
         self.wake.set()
         return job
 

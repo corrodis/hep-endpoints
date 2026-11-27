@@ -75,7 +75,7 @@ class Service:
         self.new_app()
 
     def new_app(self):
-        self.store = JobStore(list(self.backend.compute), self.cfg.jobs_dir, poll_s=0.01)
+        self.store = JobStore(list(self.backend.compute), self.cfg.jobs_dir, poll_s=0.01, project=self.cfg.project)
         self.http = TestClient(create_app(self.cfg, self.store, self.backend))
 
     def url(self, path):
@@ -349,3 +349,16 @@ def test_a_task_can_be_deleted(svc):
     assert svc.http.delete(svc.url(f"task/{tid}"), headers=AUTH).status_code == 200
     assert svc.get(f"task/{tid}").status_code == 404
     assert svc.http.delete(svc.url(f"task/{tid}"), headers=AUTH).status_code == 404
+
+
+def test_batch_attributes_that_mean_nothing_here_are_noted_not_refused(svc):
+    d = script(svc, "run.sh", "echo hi\n")
+    plain = svc.post("compute/job/eaf-cpu", json=spec(d, attributes={"duration": 60, "account": "proj"})).json()
+    assert plain["status"]["meta_data"] is None                                # the one project: nothing to say
+    attrs = {"duration": 60, "queue_name": "regular", "account": "m1234", "custom_attributes": {"qos": "debug"}}
+    job = svc.post("compute/job/eaf-cpu", json=spec(d, attributes=attrs)).json()
+    notes = job["status"]["meta_data"]["ignored"]
+    assert [n.split()[0] for n in notes] == ["queue_name", "account", "custom_attributes"]
+    assert "'proj'" in notes[1] and "qos" in notes[2]
+    status = svc.run(job["id"])
+    assert status["state"] == "completed" and status["meta_data"]["ignored"] == notes

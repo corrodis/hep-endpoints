@@ -19,7 +19,7 @@ def build(cfg):
     if cfg.backend not in BACKENDS:
         raise site.SiteConfigError(f"HEPEP_IRI_BACKEND={cfg.backend!r}; known: {', '.join(BACKENDS)}")
     backend = importlib.import_module(BACKENDS[cfg.backend]).build(cfg)
-    store = JobStore(list(backend.compute), cfg.jobs_dir, poll_s=cfg.poll_s)
+    store = JobStore(list(backend.compute), cfg.jobs_dir, poll_s=cfg.poll_s, project=cfg.project)
     return create_app(cfg, store, backend), store, backend
 
 
