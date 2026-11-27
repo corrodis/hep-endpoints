@@ -424,7 +424,9 @@ class EAFEndpoint:
         if contain is not None:
             box = d / "box"
             c = contain.but(rw=contain.rw + (str(box),), gpu=bool(resources.gpus))
-            run = shlex.join(c.argv(["bash", str(box / "job.sh")], home=str(box / "home"), tmp=str(box / "tmp")))
+            # nproc inside a container without /proc sees the whole machine, not the server: measured outside
+            run = c.shell(["bash", str(box / "job.sh")], home=str(box / "home"), tmp=str(box / "tmp"),
+                          outside={"HEPEP_CORES": "$(nproc)", "OMP_NUM_THREADS": "$(nproc)"})
         inner = (f"trap {shlex.quote(done(143) + '; exit 143')} TERM; echo $$ > {q['job.pid']}; "
                  f"[ -e {q['cancelled']} ] && {{ {done(143)}; exit 143; }}; "
                  f"( sleep {wall}; echo 1 > {q['timedout']}; kill -TERM -- -$$ ) & w=$!; "

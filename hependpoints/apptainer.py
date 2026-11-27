@@ -8,6 +8,12 @@ jobs must be contained, what they may bind) belongs to the caller. Where a new /
 container such as an EAF server), ``mount_proc=False`` leaves the job without /proc: binding the outer /proc instead
 would show the environments of the user's other processes, which can hold tokens.
 
+A GPU job in such a container cannot use ``--containall`` with ``--nv`` (the minimal /dev cannot take the MIG
+capability devices), and the driver finds a MIG slice only through /proc/driver/nvidia, /proc/devices and the
+NVIDIA_VISIBLE_DEVICES of the outer container. So a GPU job without /proc gets the outer /dev (the container's own,
+not a host's), those two parts of /proc read-only, and those variables, but still no home, no other storage, no
+working directory and no other part of /proc (checked on the EAF, 2026-11-27).
+
 A grid job that ships its own image runs it with the Apptainer of the worker (for FNAL grid workers the OSG build on
 /cvmfs, which runs unprivileged inside the job's container). Mounting a SIF file needs FUSE (squashfuse); many grid
 workers have no /dev/fuse, so ``apptainer exec image.sif`` fails there. The image can still run from a sandbox
@@ -21,11 +27,15 @@ only the job's own variables; all names and paths are arguments.
 """
 from __future__ import annotations
 
+import shlex
 from dataclasses import asdict, dataclass, replace
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 #: OSG's build on /cvmfs: runs unprivileged on hosts and inside containers that allow user namespaces.
 DEFAULT_APPTAINER = "/cvmfs/oasis.opensciencegrid.org/mis/apptainer/current/bin/apptainer"
+#: What a GPU job without /proc needs of the outer container to find its MIG slice.
+GPU_PROC = ("/proc/driver/nvidia", "/proc/devices")
+GPU_VARIABLES = ("NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES", "CUDA_VISIBLE_DEVICES")
 
 
 @dataclass(frozen=True)
@@ -43,9 +53,15 @@ class Containment:
     gpu: bool = False
 
     def argv(self, command: Sequence[str], home: str, tmp: str) -> List[str]:
-        a = [self.apptainer, "exec", "--containall"]
-        if not self.mount_proc:
-            a += ["--no-mount", "proc"]
+        if self.gpu and not self.mount_proc:            # see the module text: the outer /dev, two parts of /proc
+            a = [self.apptainer, "exec", "--cleanenv", "--ipc", "--pid", "--no-mount", "proc,home,cwd,tmp,hostfs",
+                 "--bind", f"{home}:{home}"]
+            for p in GPU_PROC:
+                a += ["--bind", f"{p}:{p}:ro"]
+        else:
+            a = [self.apptainer, "exec", "--containall"]
+            if not self.mount_proc:
+                a += ["--no-mount", "proc"]
         a += ["--home", home, "--pwd", home, "--bind", f"{tmp}:/tmp"]
         for p in self.rw:
             a += ["--bind", f"{p}:{p}"]
@@ -56,6 +72,15 @@ class Containment:
         if self.gpu:
             a.append("--nv")
         return a + [self.image, *command]
+
+    def shell(self, command: Sequence[str], home: str, tmp: str, outside: Dict[str, str] = None) -> str:
+        """``argv`` as one line for the outer shell, with variables taken from it: `outside` maps a name to a shell
+        expression evaluated there (e.g. the core count), and a GPU job gets the outer GPU variables. They reach the
+        job as APPTAINERENV_<name>, which ``--cleanenv`` lets through."""
+        words = [f'"APPTAINERENV_{k}={v}"' for k, v in (outside or {}).items()]
+        if self.gpu:            # only those that are set: an empty CUDA_VISIBLE_DEVICES would hide every GPU
+            words += [f'${{{v}+"APPTAINERENV_{v}=${v}"}}' for v in GPU_VARIABLES]
+        return ("env " + " ".join(words) + " " if words else "") + shlex.join(self.argv(command, home, tmp))
 
     def but(self, **changes) -> "Containment":
         return replace(self, **changes)

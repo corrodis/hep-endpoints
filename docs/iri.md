@@ -139,7 +139,11 @@ In agent mode
 - the bearer token is the agent token (`HEPEP_IRI_AGENT_TOKEN_FILE`, made by `prepare`), never the EAF hub token,
   which stays with the service;
 - a job may name the configured image in `container` (or leave it out); other images and volume mounts are refused;
-- GPU jobs get `--nv`.
+- GPU jobs get `--nv`; inside an EAF server that cannot be combined with `--containall`, so a GPU job gets the
+  server's own `/dev`, `/proc/driver/nvidia` and `/proc/devices` (read-only) and the server's `NVIDIA_VISIBLE_DEVICES`,
+  which the driver needs to find the MIG slice, and still nothing else of `/proc`, no home and no other storage;
+- the job learns the server's core count from `HEPEP_CORES` and `OMP_NUM_THREADS` (without `/proc`, `nproc` inside
+  sees the whole machine).
 
 The container starts without `/proc`: an EAF server refuses to mount a new one, and binding the server's own would
 show the environments of the user's other processes, which hold tokens. Python, the experiment setup and its

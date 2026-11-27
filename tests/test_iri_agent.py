@@ -45,6 +45,7 @@ while args[i].startswith("--"):
     else:
         opts.append([args[i]]); i += 1
 image, cmd = args[i], args[i + 1:]
+env.update({{k[len("APPTAINERENV_"):]: v for k, v in os.environ.items() if k.startswith("APPTAINERENV_")}})
 json.dump({{"opts": opts, "image": image, "cmd": cmd}}, open(os.path.join(home, "..", "apptainer.json"), "w"))
 os.chdir(home)
 os.execvpe(cmd[0], cmd, {{"PATH": os.environ["PATH"], "HOME": home, **env}})
@@ -113,7 +114,8 @@ def agent(tmp_path, monkeypatch):
 
 
 def job(d, **extra):
-    return {"executable": "/bin/bash", "arguments": ["-c", "echo hi from $PWD; echo $SPACK_USER_CACHE_PATH"],
+    return {"executable": "/bin/bash", "arguments": ["-c", "echo hi from $PWD; echo $SPACK_USER_CACHE_PATH; "
+                                                           "echo cores $HEPEP_CORES $OMP_NUM_THREADS"],
             "directory": str(d), "attributes": {"duration": 60}, **extra}
 
 
@@ -124,7 +126,8 @@ def test_a_job_runs_contained_and_sees_only_what_is_bound(agent):
     assert r.status_code == 200, r.text
     status = agent.run(r.json()["id"])
     assert status["state"] == "completed", status
-    assert (d / "stdout.txt").read_text() == f"hi from {d}\n{agent.cache}\n"     # default output in the directory
+    cores = os.cpu_count() and len(os.sched_getaffinity(0))
+    assert (d / "stdout.txt").read_text() == f"hi from {d}\n{agent.cache}\ncores {cores} {cores}\n"
     call = agent.call(r.json()["id"])
     opts = [tuple(o) for o in call["opts"]]
     box = agent.shared / "eaf-jobs" / r.json()["id"] / "box"
@@ -139,12 +142,24 @@ def test_a_job_runs_contained_and_sees_only_what_is_bound(agent):
     assert not (box / "job.pid").exists() and (box.parent / "job.pid").exists()
 
 
-def test_a_gpu_job_gets_the_gpu(agent):
+def test_a_gpu_job_gets_the_gpu_and_only_what_it_needs_for_it(agent, monkeypatch):
+    """As checked on the EAF: --nv cannot work with --containall's minimal /dev there, and the MIG slice is found only
+    through /proc/driver/nvidia, /proc/devices and NVIDIA_VISIBLE_DEVICES; still no home and no other /proc."""
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "MIG-test")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     d = agent.ws / "g"
     d.mkdir()
-    r = agent.post("compute/job/eaf-gpu-10gb", json=job(d))
+    r = agent.post("compute/job/eaf-gpu-10gb", json={**job(d), "arguments": ["-c", "env | sort"]})
     assert agent.run(r.json()["id"], "eaf-gpu-10gb")["state"] == "completed"
-    assert ["--nv"] in agent.call(r.json()["id"])["opts"]
+    opts = [tuple(o) for o in agent.call(r.json()["id"])["opts"]]
+    assert ("--nv",) in opts and ("--containall",) not in opts and ("--cleanenv",) in opts
+    assert ("--no-mount", "proc,home,cwd,tmp,hostfs") in opts
+    binds = [v for o, v in (o for o in opts if len(o) == 2) if o == "--bind"]
+    assert "/proc/driver/nvidia:/proc/driver/nvidia:ro" in binds and "/proc/devices:/proc/devices:ro" in binds
+    assert not [b for b in binds if b.startswith("/proc") and b.split(":")[0] not in ("/proc/driver/nvidia",
+                                                                                       "/proc/devices")]
+    seen = (d / "stdout.txt").read_text()
+    assert "NVIDIA_VISIBLE_DEVICES=MIG-test" in seen and "CUDA_VISIBLE_DEVICES" not in seen   # unset: not passed
 
 
 def test_only_the_agent_token_is_taken(agent):
