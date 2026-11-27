@@ -24,9 +24,12 @@ EAF resources:
 
 | Resource | What a job gets |
 |---|---|
-| `eaf-cpu` | a CPU server (`HEPEP_EAF_CPU_PROFILE`, `HEPEP_EAF_CPU_IMAGE`) |
-| `eaf-gpu` | a GPU slice, tried in the order of `HEPEP_EAF_SLICES` |
-| `eaf-gpu-10gb`, `eaf-gpu-20gb`, `eaf-gpu-40gb` | exactly that slice |
+| `eaf-cpu` | a CPU server (`HEPEP_EAF_CPU_PROFILE`, `HEPEP_EAF_CPU_IMAGE`); 8 cores when tested |
+| `eaf-gpu` | a GPU slice, tried in the order of `HEPEP_EAF_SLICES`; the server had 2 CPU cores when tested |
+| `eaf-gpu-10gb`, `eaf-gpu-20gb`, `eaf-gpu-40gb` | exactly that slice (2 CPU cores) |
+
+A job that needs many CPU cores belongs on `eaf-cpu`. The cores and memory a job description asks for are recorded
+but not checked against what the server has.
 | `eaf-storage` | the directories in `HEPEP_IRI_ROOTS` (default: the EAF job directory) |
 
 ## How a job runs
@@ -46,6 +49,25 @@ allows one besides the default server). With `HEPEP_EAF_SERVER_NAME=-` the jobs 
 server the user started there by hand is used when it fits and never stopped.
 
 IRI states: `new`, `queued`, `active`, `completed`, `failed` (with `exit_code`), `canceled`.
+
+## From a job description to a command
+
+An IRI job names an executable and its arguments, not a script; a client that wants a script uploads it and runs it
+with `/bin/bash`. The service turns the description into a few lines of shell, run detached in the server:
+
+```bash
+cd <directory> || exit 1
+export NAME='value'                      # each entry of environment
+source <pre_launch>                      # if given
+<executable> <arguments...> < <stdin_path> > <stdout_path> 2> <stderr_path>
+rc=$?
+source <post_launch>                     # if given
+exit $rc
+```
+
+`attributes.duration` (seconds) is the wall time: a job still running then is killed and reported `failed` ("timed
+out"). The job's own log (`job.log`) and its exit record are in `<HEPEP_EAF_WORKDIR>/<job id>/`; the status lists the
+log's path in `meta_data`.
 
 What is refused at once, with the reason: containers, reservations, more than one node, launchers other than
 `single`, a GPU on `eaf-cpu`, relative paths, a working directory that does not exist.
@@ -88,6 +110,21 @@ Then, with the token in `IRI_TOKEN`:
 ```bash
 python3 examples/iri_hello_job.py <a directory under the storage roots> eaf-cpu
 ```
+
+## Keeping it running
+
+The service runs as long as the process does. On a shared interactive machine, start it so that it survives the end
+of the login and writes to a log file in a data area (not the home directory), for example with `nohup`:
+
+```bash
+L=/path/to/your/data/area/hepep-iri.log
+nohup hepep-iri </dev/null >> "$L" 2>&1 &
+```
+
+and stop it with `pkill -u "$USER" -f hepep-iri`. A `tmux` session works as well and lets you watch it. After a
+restart (or a reboot of the machine) jobs that were running are picked up again from the job table. The service needs
+no Kerberos ticket: it reads the token file and its own directories only. The log shows each job's states and each
+server start, stop and replacement; `HEPEP_IRI_ACCESS_LOG=1` adds every HTTP request.
 
 ## Tests
 

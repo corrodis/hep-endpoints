@@ -72,11 +72,11 @@ def build(cfg: Settings, endpoint: EAFEndpoint = None) -> Backend:
         return hmac.compare_digest(token.encode(), real.encode())
 
     compute = (
-        ComputeResource("eaf-cpu", ep, "A CPU server of the Elastic Analysis Facility; one job at a time.", group=GROUP),
+        ComputeResource("eaf-cpu", ep, "A CPU server of the Elastic Analysis Facility (8 cores when tested); one job at a time.", group=GROUP),
         ComputeResource("eaf-gpu", ep, "A GPU slice (A100 MIG) of the Elastic Analysis Facility, in the configured "
-                        f"order ({', '.join(ep.slices)}); one job at a time.", gpu=True, group=GROUP),
+                        f"order ({', '.join(ep.slices)}); the server has few CPU cores (2 when tested); one job at a time.", gpu=True, group=GROUP),
         *(ComputeResource(f"eaf-gpu-{gb}gb", ep, f"A {gb} GB GPU slice (A100 MIG, {sl}) of the Elastic Analysis "
-                          "Facility; one job at a time.", gpu=True, gpu_type=sl, group=GROUP)
+                          "Facility; the server has few CPU cores (2 when tested); one job at a time.", gpu=True, gpu_type=sl, group=GROUP)
           for sl, gb in (("1g.10gb", 10), ("2g.20gb", 20), ("4g.40gb", 40))),
     )
     storage = StorageResource("eaf-storage", tuple(roots), "Directories that the EAF servers and this machine both "
