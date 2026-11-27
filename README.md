@@ -115,6 +115,7 @@ dependency lines are part of the job file, so they are part of the request's ide
 | `cpu_profile` | `HEPEP_EAF_CPU_PROFILE` | spawner profile of a CPU server (default: the hub's FIFE CPU profile) |
 | `cpu_image` | `HEPEP_EAF_CPU_IMAGE` | image of a CPU server (default `AL9-pixi`) |
 | `server_name` | `HEPEP_EAF_SERVER_NAME` | run jobs in this named server (the hub must allow named servers); unset or `-`: the default server |
+| `launch_wait_s` | `HEPEP_EAF_LAUNCH_WAIT_S` | 0 (default): a submit that gets no server raises; > 0: the job waits as queued with the reason (retried each minute) and fails after this many seconds |
 | `take_over` | `HEPEP_EAF_TAKE_OVER` | `1`: also stop servers this endpoint did not start (default off) |
 
 A job that asks for no GPU (`gpus=0`) runs on a CPU server, a GPU job on a MIG slice; a CPU job also runs on a GPU

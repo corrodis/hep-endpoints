@@ -69,7 +69,8 @@ class Service:
         self.hub = FakeHub()
         self.endpoint = EAFEndpoint(workdir=str(self.work / "jobs"), shared_prefix=str(tmp_path / "shared"),
                                     state_dir=self.state / "eaf", hub_client=self.hub, start_timeout_s=2,
-                                    poll_s=0.01, linger_s=0, idle_stop="inline")
+                                    poll_s=0.01, linger_s=0, idle_stop="inline", launch_wait_s=3600,
+                                    launch_retry_s=0)
         self.backend = build(self.cfg, endpoint=self.endpoint)
         self.new_app()
 
@@ -202,13 +203,18 @@ def test_the_users_own_server_is_used_but_never_stopped(svc):
     assert svc.hub.starts == [] and svc.hub.stops == 0 and svc.hub.srv["started"] == "by-hand"
 
 
-def test_a_cpu_server_started_by_hand_refuses_a_gpu_job(svc):
+def test_a_gpu_job_waits_while_a_cpu_server_started_by_hand_is_in_the_way(svc):
     svc.hub.srv = {"ready": True, "pending": None, "url": "/user/u/", "started": "by-hand",
                    "user_options": {"profile": "some-cpu-profile", "imagecpu": "x"}}
     d = script(svc, "run.sh", "true\n")
-    status = svc.run(svc.post("compute/job/eaf-gpu", json=spec(d)).json()["id"], "eaf-gpu")
-    assert status["state"] == "failed" and "did not start" in status["message"]
-    assert svc.hub.stops == 0
+    job_id = svc.post("compute/job/eaf-gpu", json=spec(d)).json()["id"]
+    svc.store.step()
+    status = svc.get(f"compute/status/eaf-gpu/{job_id}").json()["status"]
+    assert status["state"] == "queued" and "did not start" in status["message"]
+    assert svc.hub.stops == 0 and svc.hub.starts == []
+    svc.hub.srv = None                                                       # the user stopped their server
+    assert svc.run(job_id, "eaf-gpu")["state"] == "completed"
+    assert slice_of(svc.hub.starts[0]) == svc.endpoint.slices[0]
 
 
 def test_gpu_jobs_start_gpu_servers_of_the_asked_size(svc):

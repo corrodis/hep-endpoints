@@ -47,9 +47,12 @@ server the user started there by hand is used when it fits and never stopped.
 
 IRI states: `new`, `queued`, `active`, `completed`, `failed` (with `exit_code`), `canceled`.
 
-What is refused, with the reason: containers, reservations, more than one node, launchers other than `single`, a GPU
-on `eaf-cpu`, relative paths, a working directory that does not exist, and a GPU job while a CPU server that the user
-started by hand runs (stop it at the hub first, or set `HEPEP_EAF_TAKE_OVER=1`).
+What is refused at once, with the reason: containers, reservations, more than one node, launchers other than
+`single`, a GPU on `eaf-cpu`, relative paths, a working directory that does not exist.
+
+A job whose server cannot be had now (no free slice, the named-server place taken, a server started by hand in the
+way) waits as `queued`, with the reason in its message, and is retried each minute; after an hour
+(`HEPEP_EAF_LAUNCH_WAIT_S`) it fails with that reason.
 
 ## Login
 

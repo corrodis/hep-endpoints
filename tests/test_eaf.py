@@ -606,3 +606,44 @@ def test_keepalive_reports_activity_of_the_endpoints_server(tmp_path):
     ep, _ = make(tmp_path, hub, server_name="hepep")
     ep.keepalive()
     assert hub.calls[-1][1] == "/hub/api/users/u/activity" and "hepep" in hub.calls[-1][2]["servers"]
+
+
+def test_with_launch_wait_a_blocked_job_waits_as_queued(tmp_path):
+    hub = FakeHub(run=False)
+    hub.srv = {"ready": True, "pending": None, "url": "/user/u/", "started": "by-hand",
+               "user_options": {"profile": "some-cpu-profile", "imagecpu": "x"}}
+    ep, clock = make(tmp_path, hub, launch_wait_s=3600)
+    ep.submit("g", "true\n", Resources(gpus=1, minutes=5))                       # no raise: recorded as queued
+    st = ep.status("g")
+    assert st.state == "working" and st.queued and "did not start" in st.message
+    clock.t += 30
+    hub.srv = None                                                               # the user stopped their server
+    assert ep.status("g").queued and hub.starts == []                            # retried at most once a minute
+    clock.t += 31
+    st = ep.status("g")
+    assert not st.queued and ep.state.get("g").resources["slice"] == "2g.20gb"   # launched now
+
+
+def test_with_launch_wait_a_job_gives_up_after_the_wait(tmp_path):
+    hub = FakeHub(available=(), run=False)                                       # no slice ever free
+    ep, clock = make(tmp_path, hub, launch_wait_s=600)
+    ep.submit("g", "true\n", Resources(gpus=1, minutes=5))
+    assert ep.status("g").queued and "no capacity" in ep.status("g").message
+    tries = len(hub.starts)
+    clock.t += 30
+    ep.status("g")
+    assert len(hub.starts) == tries                                              # no new spawn within a minute
+    clock.t += 700
+    st = ep.status("g")
+    assert st.state == "failed" and "could not be started within 10 min: eaf: no capacity" in st.message
+    assert ep.status("g").state == "failed"                                      # final, cached
+
+
+def test_without_launch_wait_a_blocked_submit_still_raises(tmp_path, monkeypatch):
+    hub = FakeHub(available=(), run=False)
+    ep, _ = make(tmp_path, hub)
+    assert ep.launch_wait_s == 0
+    with pytest.raises(EndpointError, match="no capacity"):
+        ep.submit("g", "true\n", Resources(gpus=1, minutes=5))
+    monkeypatch.setenv("HEPEP_EAF_LAUNCH_WAIT_S", "120")
+    assert make(tmp_path / "b", FakeHub())[0].launch_wait_s == 120

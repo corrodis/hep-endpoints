@@ -48,6 +48,10 @@ Configuration (arguments, else the environment):
   take_over       $HEPEP_EAF_TAKE_OVER (1/true)  also stop servers this endpoint did not start (default off)
   server_name     $HEPEP_EAF_SERVER_NAME     a named server to run jobs in (the hub must allow named servers); unset
                                              or "-": the user's default server
+  launch_wait_s   $HEPEP_EAF_LAUNCH_WAIT_S   0 (default): a submit whose server cannot be had now raises ("no capacity",
+                                             a server in the way). > 0: the job is queued with the reason instead,
+                                             retried at most every launch_retry_s (60 s), and fails after this many
+                                             seconds
   idle_stop       $HEPEP_EAF_IDLE_STOP       "watcher" (default: a detached process stops the server after the linger)
                                              or "inline" (the caller calls tick())
   state_dir       $HEPEP_STATE_DIR/<name>    local job records (default ~/.hependpoints/eaf)
@@ -196,6 +200,7 @@ class EAFEndpoint:
     SLICES_VARS = ("HEPEP_EAF_SLICES",)
     IDLE_STOP_VARS = ("HEPEP_EAF_IDLE_STOP",)
     SERVER_NAME_VARS = ("HEPEP_EAF_SERVER_NAME",)
+    LAUNCH_WAIT_VARS = ("HEPEP_EAF_LAUNCH_WAIT_S",)
     SLICE_TIMEOUT_VARS = ("HEPEP_EAF_SLICE_TIMEOUT_S",)
     CONFIG_HINT = site.DEFAULT_HINT
     WATCHER_MODULE = "hependpoints.eaf"
@@ -209,7 +214,8 @@ class EAFEndpoint:
                  name: str = "eaf", environment: Optional[JobEnvironment] = None, profile: str = PROFILE,
                  image: str = IMAGE, take_over: Optional[bool] = None, cpu_profile: Optional[str] = None,
                  cpu_image: Optional[str] = None, idle_stop: Optional[str] = None,
-                 server_name: Optional[str] = None, **_ignored):
+                 server_name: Optional[str] = None, launch_wait_s: Optional[float] = None,
+                 launch_retry_s: float = 60.0, **_ignored):
         self.name = name
         self.workdir = (workdir or site.require(*self.WORKDIR_VARS, hint=self.CONFIG_HINT)).rstrip("/")
         self.shared_prefix = shared_prefix or site.require(*self.SHARED_PREFIX_VARS, hint=self.CONFIG_HINT)
@@ -234,6 +240,8 @@ class EAFEndpoint:
         self._stop_pending = self.idle_stop == "inline" and self._owned_file.exists()
         name = server_name if server_name is not None else (self._first(self.SERVER_NAME_VARS) or "")
         self.server_name = "" if name == "-" else name
+        wait = launch_wait_s if launch_wait_s is not None else self._first(self.LAUNCH_WAIT_VARS)
+        self.launch_wait_s, self.launch_retry_s = float(wait or 0), float(launch_retry_s)
         if self.server_name and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", self.server_name):
             raise EndpointError(f"eaf: server_name {self.server_name!r}: letters, digits, _ and - only")
         self.hub = hub_client or HubClient(hub or site.setting("HEPEP_EAF_HUB", HUB),
@@ -456,8 +464,30 @@ class EAFEndpoint:
         if self._running_job() or self._queue():
             self.state.put(rec)                     # queued: launched by a later status call
             return rec
-        self._launch(rec)                           # may raise "no capacity": nothing recorded then
+        try:
+            self._launch(rec)                       # may raise "no capacity": nothing recorded then
+        except EndpointError as e:
+            if not self.launch_wait_s:
+                raise
+            self._launch_failed(rec, e)             # launch_wait_s: queued with the reason, retried later
         return rec
+
+    def _launch_failed(self, rec: JobRecord, e: EndpointError) -> None:
+        rec.resources["last_launch_error"] = str(e)[:300]
+        rec.resources["last_launch_try"] = self.clock()
+        self.state.put(rec)
+
+    def _expired(self, rec: JobRecord) -> bool:
+        """With launch_wait_s: a queued job that could not be launched within it is failed, with the last reason."""
+        if not (self.launch_wait_s and rec.final is None and not rec.resources.get("launched_at")
+                and rec.resources.get("last_launch_error")
+                and self.clock() - rec.submitted_at > self.launch_wait_s):
+            return False
+        rec.final = JobStatus("failed", f"could not be started within {self.launch_wait_s / 60:.0f} min: "
+                              + rec.resources["last_launch_error"], "", rec.job_id).__dict__.copy()
+        rec.resources["ended_at"] = self.clock()
+        self.state.put(rec)
+        return True
 
     def _launch(self, rec: JobRecord) -> None:
         res = Resources(**{k: rec.resources[k] for k in Resources.__dataclass_fields__ if k in rec.resources})
@@ -479,14 +509,16 @@ class EAFEndpoint:
     def _advance_locked(self) -> None:
         if self._running_job():
             return
-        q = self._queue()
+        q = [r for r in self._queue() if not self._expired(r)]
         if not q:
             return
+        last = q[0].resources.get("last_launch_try")
+        if self.launch_wait_s and last and self.clock() - last < self.launch_retry_s:
+            return                              # tried a moment ago: no new spawn attempt yet
         try:
             self._launch(q[0])
         except EndpointError as e:              # no capacity now: stays queued, reported in its status message
-            q[0].resources["last_launch_error"] = str(e)[:200]
-            self.state.put(q[0])
+            self._launch_failed(q[0], e)
 
     def _record(self, handle: str) -> JobRecord:
         rec = self.state.get(handle)
@@ -532,6 +564,8 @@ class EAFEndpoint:
             return JobStatus(**rec.final)
         self._advance()
         rec = self._record(handle)
+        if not rec.resources.get("launched_at") and (rec.final or self._expired(rec)):
+            return JobStatus(**rec.final)               # cancelled or given up while queued
         if not rec.resources.get("launched_at"):
             ahead = [r.handle for r in self._queue()].index(handle)
             err = rec.resources.get("last_launch_error", "")

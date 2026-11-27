@@ -7,7 +7,8 @@
                  must lie on storage the EAF servers mount at the same path (HEPEP_EAF_SHARED_PREFIX)
 
 Jobs run in a named server of their own (HEPEP_EAF_SERVER_NAME, default "hepep"; "-" for the user's default server),
-so the server the user works in is never in the way.
+so the server the user works in is never in the way. A job whose server cannot be had now (no free slice, a server
+in the way) waits as queued with the reason, for up to an hour (HEPEP_EAF_LAUNCH_WAIT_S), then fails.
 
 The bearer token of a request must be the hub token in HEPEP_EAF_TOKEN_FILE, the one the endpoint uses for its own
 hub calls; so the service holds no secret of its own, and the file must be readable by the user only. The endpoint
@@ -30,6 +31,7 @@ from .resources import Backend, ComputeResource, StorageResource, Unavailable
 
 GROUP = "eaf"
 SERVER_NAME = "hepep"
+LAUNCH_WAIT_S = 3600.0          # a job whose server cannot be had waits as queued this long, then fails
 
 
 def alive_check(hub: str, ttl_s: float = 60.0) -> Callable[[], bool]:
@@ -50,7 +52,8 @@ def alive_check(hub: str, ttl_s: float = 60.0) -> Callable[[], bool]:
 
 def build(cfg: Settings, endpoint: EAFEndpoint = None) -> Backend:
     ep = endpoint or EAFEndpoint(state_dir=(cfg.state_dir or site.state_dir("iri")) / "eaf", idle_stop="inline",
-                                 server_name=site.setting("HEPEP_EAF_SERVER_NAME", SERVER_NAME))
+                                 server_name=site.setting("HEPEP_EAF_SERVER_NAME", SERVER_NAME),
+                                 launch_wait_s=site.number("HEPEP_EAF_LAUNCH_WAIT_S", LAUNCH_WAIT_S))
     if ep.idle_stop != "inline":                    # the service's loop ticks; no detached watcher
         ep.idle_stop = "inline"
         ep._stop_pending = ep._owned_file.exists()
