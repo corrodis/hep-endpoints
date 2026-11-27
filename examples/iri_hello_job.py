@@ -5,9 +5,11 @@
     IRI_URL     the service (default http://127.0.0.1:8460/api/v1)
 
     python3 iri_hello_job.py <directory under the service's storage roots> [resource] [--sleep S] [--cancel-after N]
+                             [--script FILE]
 
 The resource is one of eaf-cpu (default), eaf-gpu, eaf-gpu-10gb, eaf-gpu-20gb, eaf-gpu-40gb. --sleep makes the job
-sleep S seconds before it ends; --cancel-after cancels it N seconds after it became active. While the service is
+sleep S seconds before it ends; --cancel-after cancels it N seconds after it became active; --script runs that local
+file instead of the built-in script. While the service is
 unreachable (restarted), the script waits for it, for up to five minutes.
 
 Only the standard library is used, so that the calls are easy to read: this is what any IRI client does.
@@ -80,6 +82,7 @@ def main():
     ap.add_argument("resource", nargs="?", default="eaf-cpu")
     ap.add_argument("--sleep", type=int, default=0)
     ap.add_argument("--cancel-after", type=float, default=None)
+    ap.add_argument("--script", default=None, help="a local file to run instead of the built-in script")
     a = ap.parse_args()
     if "IRI_TOKEN" not in os.environ:
         sys.exit("set IRI_TOKEN")
@@ -87,7 +90,8 @@ def main():
     for r in call("GET", "status/resources"):
         print(f"resource {r['id']:12} {r['resource_type']:8} {r['current_status']}")
     output(call("POST", "filesystem/mkdir/eaf-storage", body={"path": where, "parent": True}))
-    output(call("POST", "filesystem/upload/eaf-storage", params={"path": f"{where}/run.sh"}, upload=(SCRIPT + (f"sleep {a.sleep}\n" if a.sleep else "") + "echo ended: $(date +%T)\n").encode()))
+    body = open(a.script).read() if a.script else SCRIPT
+    output(call("POST", "filesystem/upload/eaf-storage", params={"path": f"{where}/run.sh"}, upload=(body + (f"sleep {a.sleep}\n" if a.sleep else "") + "echo ended: $(date +%T)\n").encode()))
     job = call("POST", f"compute/job/{resource}", body={
         "name": "hello", "executable": "/bin/bash", "arguments": ["run.sh"], "directory": where,
         "stdout_path": f"{where}/stdout.txt", "stderr_path": f"{where}/stderr.txt",
