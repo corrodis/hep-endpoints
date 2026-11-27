@@ -13,11 +13,17 @@ interface, so others can be added.
 | | `status/incidents`, `status/events` | always empty: the state is in each resource's `current_status` |
 | account | `account/projects`, `account/capabilities` | one project (`HEPEP_IRI_PROJECT`); no allocations or capabilities |
 | compute | `compute/job`, `compute/status`, `compute/cancel` | the endpoint |
-| filesystem | `ls`, `view`, `head`, `tail` (`lines` or `bytes`), `stat`, `mkdir`, `upload` | files as the user, inside `HEPEP_IRI_ROOTS`; answered as tasks |
+| filesystem | `ls`, `view`, `head`, `tail`, `stat`, `file`, `checksum`, `download`, `mkdir`, `upload`, `cp`, `mv`, `rm`, `symlink`, `compress`, `extract` | files as the user, inside `HEPEP_IRI_ROOTS`; answered as tasks |
 | task | `task`, `task/{id}` (GET, DELETE) | results of the filesystem calls |
 
-Other calls of the specification answer 501 (changing a submitted job, the other filesystem commands); every error is
-a problem document (`application/problem+json`). Interactive documentation: `/api/v1/docs`.
+Other calls of the specification answer 501: changing a submitted job, `chmod`, `chown`. Every error is a problem
+document (`application/problem+json`).
+
+Every call except the status group needs the token (see Login). Nothing leaves the roots: a path is checked after
+following its links, and `cp`/`compress` with `dereference` refuse links that lead out; `extract` refuses members
+that would land outside the target. `rm` removes a file, a link (never what it points to) or a whole directory, never
+a root itself; each removal is in the service log. `download` gives a file of at most 5 MB as text, or as a
+`data:` URL when it is not text. Interactive documentation: `/api/v1/docs`.
 
 ## EAF resources
 

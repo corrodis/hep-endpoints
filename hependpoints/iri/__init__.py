@@ -8,7 +8,8 @@ the part of the IRI Facility API v1 that a job needs:
                 filesystem/resources, status/incidents, status/events                  (open, as in the spec)
     account     account/projects (one project), account/capabilities (none)
     compute     compute/job, compute/status, compute/cancel                             (the endpoint)
-    filesystem  ls, view, head, tail, stat, mkdir, upload                               (files as the user)
+    filesystem  ls, view, head, tail, stat, file, checksum, download, mkdir, upload,
+                cp, mv, rm, symlink, compress, extract (not chmod, chown)            (files as the user)
     task        task, task/{id} (GET, DELETE)                                           (filesystem results)
 
 Behind it is one backend (``HEPEP_IRI_BACKEND``; today ``eaf``), which supplies the endpoint, the IRI resources, the

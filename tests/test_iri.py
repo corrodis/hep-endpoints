@@ -257,7 +257,7 @@ def test_a_missing_file_is_a_failed_task_and_missing_calls_say_so(svc):
     r = svc.get("filesystem/view/eaf-storage", params={"path": str(svc.work / "nothing.json")})
     task = svc.get(f"task/{r.json()['task_id']}").json()
     assert task["status"] == "failed" and "No such file" in task["result"]["error"]
-    assert svc.http.delete(svc.url("filesystem/rm/eaf-storage"), headers=AUTH, params={"path": "/x"}).status_code == 501
+    assert svc.http.put(svc.url("filesystem/chown/eaf-storage"), headers=AUTH, json={"path": "/x"}).status_code == 501
     assert svc.get("filesystem/mkdir/eaf-storage", params={"path": "/"}).status_code == 405
     # how some clients ask whether upload exists: an empty path must not answer 501
     r = svc.post("filesystem/upload/eaf-storage", params={"path": ""}, files={"file": ("probe", b"", "application/octet-stream")})
@@ -368,3 +368,125 @@ def test_job_records_are_private(svc):
     svc.post("compute/job/eaf-cpu", json=spec(script(svc, "run.sh", "true\n")))
     for d in (svc.cfg.jobs_dir, svc.state / "eaf"):
         assert d.stat().st_mode & 0o077 == 0, d
+
+
+OPEN = {"facility", "facility/sites", "facility/sites/{site_id}", "status/resources", "status/resources/{resource_id}",
+        "status/incidents", "status/incidents/{incident_id}", "status/events", "status/events/{event_id}",
+        "compute/resources", "filesystem/resources", "account/capabilities", "account/capabilities/{capability_id}",
+        "docs", "openapi.json", "docs/oauth2-redirect"}
+
+
+def test_every_call_but_the_open_ones_needs_the_token(svc):
+    """Walks every route of the app, so that a call added later without the token check fails here."""
+    checked = 0
+    for route in svc.http.app.routes:
+        path = getattr(route, "path", "")
+        if not path.startswith(PREFIX + "/"):
+            continue
+        rel = path[len(PREFIX) + 1:]
+        for method in sorted(getattr(route, "methods", ()) or ()):
+            if method == "HEAD":
+                continue
+            url = svc.url(rel.replace("{", "").replace("}", ""))
+            for headers in ({}, {"Authorization": "Bearer wrong"}):
+                r = svc.http.request(method, url, headers=headers, params={"path": str(svc.work)},
+                                     json={"path": str(svc.work), "target_path": str(svc.work / "x"),
+                                           "link_path": str(svc.work / "y")})
+                if rel in OPEN:
+                    assert r.status_code != 401, (method, rel)
+                else:
+                    assert r.status_code == 401, (method, rel, r.status_code)
+            checked += rel not in OPEN
+    assert checked >= 30                                                      # the walk did find the calls
+    assert sorted(p.name for p in svc.work.iterdir()) == ["jobs"]             # and nothing was done without it
+
+
+def test_files_download_checksum_and_type(svc):
+    f = svc.work / "a.txt"
+    f.write_text("hello\n")
+    b = svc.work / "b.bin"
+    b.write_bytes(bytes(range(256)))
+    out = lambda call, path: svc.output(svc.get(f"filesystem/{call}/eaf-storage", params={"path": str(path)}))
+    assert out("download", f) == "hello\n"
+    assert out("download", b).startswith("data:application/octet-stream;base64,")
+    import hashlib
+    assert out("checksum", f) == {"algorithm": "SHA-256", "checksum": hashlib.sha256(b"hello\n").hexdigest()}
+    assert "text" in out("file", f).lower() and "directory" in out("file", svc.work).lower()
+    lines = svc.work / "l.txt"
+    lines.write_text("".join(f"{i}\n" for i in range(5)))
+    assert svc.output(svc.get("filesystem/head/eaf-storage",
+                              params={"path": str(lines), "lines": 2, "skipTrailing": True}))["content"] == "0\n1\n2\n"
+    assert svc.output(svc.get("filesystem/tail/eaf-storage",
+                              params={"path": str(lines), "lines": 2, "skipHeading": True}))["content"] == "2\n3\n4\n"
+
+
+def test_cp_mv_symlink_compress_extract(svc):
+    w = svc.work
+    (w / "d" / "sub").mkdir(parents=True)
+    (w / "d" / "sub" / "x.txt").write_text("x")
+    (w / "d" / "y.log").write_text("y")
+    post = lambda call, **body: svc.output(svc.post(f"filesystem/{call}/eaf-storage", json=body))
+    assert post("cp", path=str(w / "d"), target_path=str(w / "d2"))["type"] == "directory"
+    assert (w / "d2" / "sub" / "x.txt").read_text() == "x"
+    (w / "into").mkdir()
+    assert post("mv", path=str(w / "d2"), target_path=str(w / "into"))["name"] == "d2"       # into a directory
+    assert (w / "into" / "d2" / "y.log").exists() and not (w / "d2").exists()
+    assert post("symlink", path=str(w / "d" / "y.log"), link_path=str(w / "ln"))["type"] == "symlink"
+    assert (w / "ln").read_text() == "y"
+    post("compress", path=str(w / "d"), target_path=str(w / "d.tgz"), match_pattern=r"\.txt$")
+    post("extract", path=str(w / "d.tgz"), target_path=str(w / "out"))
+    assert (w / "out" / "d" / "sub" / "x.txt").read_text() == "x" and not (w / "out" / "d" / "y.log").exists()
+    r = svc.post("filesystem/compress/eaf-storage", json={"path": str(w / "d"), "target_path": str(w / "e"),
+                                                          "compression": "zip"})
+    assert r.status_code == 400
+    assert svc.post("filesystem/chmod/eaf-storage", json={"path": str(w), "mode": "700"}).status_code == 501
+    assert svc.http.put(svc.url("filesystem/chmod/eaf-storage"), headers=AUTH, json={}).status_code == 501
+
+
+def test_nothing_leaves_the_roots(svc, tmp_path):
+    w = svc.work
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    (w / "out_link").symlink_to(outside)
+    (w / "f.txt").write_text("f")
+    post = lambda call, **body: svc.post(f"filesystem/{call}/eaf-storage", json=body)
+    assert post("cp", path=str(outside / "keep.txt"), target_path=str(w / "k")).status_code == 403
+    assert post("cp", path=str(w / "f.txt"), target_path=str(outside / "f")).status_code == 403
+    assert post("cp", path=str(w), target_path=str(w / "copy"), dereference=True).status_code == 403   # via the link
+    assert post("mv", path=str(w / "f.txt"), target_path=str(outside)).status_code == 403
+    assert post("symlink", path=str(outside), link_path=str(w / "l2")).status_code == 403
+    assert post("compress", path=str(w), target_path=str(w / "all.tgz"), dereference=True).status_code == 403
+    assert post("extract", path=str(w / "f.txt"), target_path=str(outside / "x")).status_code == 403
+    assert not (outside / "f").exists() and not (outside / "f.txt").exists()
+    # an archive whose members point outside is refused member by member: a failed task, nothing written outside
+    import io, tarfile
+    bad = w / "bad.tar"
+    with tarfile.open(bad, "w") as tar:
+        info = tarfile.TarInfo("../../escaped.txt")
+        info.size = 1
+        tar.addfile(info, io.BytesIO(b"e"))
+    r = post("extract", path=str(bad), target_path=str(w / "x"))
+    task = svc.get(f"task/{r.json()['task_id']}").json()
+    assert task["status"] == "failed" and not list(tmp_path.rglob("escaped.txt"))
+
+
+def test_rm_is_careful(svc, tmp_path, caplog):
+    w = svc.work
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    (w / "link").symlink_to(outside)
+    (w / "dir" / "inner").mkdir(parents=True)
+    (w / "dir" / "inner" / "f").write_text("f")
+    (w / "dir" / "inner" / "out").symlink_to(outside)           # a link inside a removed tree
+    rm = lambda path: svc.http.delete(svc.url("filesystem/rm/eaf-storage"), headers=AUTH, params={"path": str(path)})
+    for path in (w, str(w) + "/", str(w / "dir") + "/..", outside / "keep.txt", w / "link" / "keep.txt", "relative", ""):
+        assert rm(path).status_code == 403, path                 # a root, outside, through a link, not absolute
+    import logging
+    with caplog.at_level(logging.INFO, logger="hependpoints.iri"):
+        assert svc.output(rm(w / "link")).endswith("removed")    # the link goes, not what it points to
+        assert svc.output(rm(w / "dir")).endswith("removed")
+    assert (outside / "keep.txt").read_text() == "keep"
+    assert not (w / "link").exists() and not (w / "dir").exists() and w.is_dir()
+    assert sum("filesystem rm" in r.message for r in caplog.records) == 2

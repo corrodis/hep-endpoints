@@ -8,6 +8,7 @@ is how IRI clients learn what a facility offers; every error is a problem docume
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import threading
 import uuid
 from collections import OrderedDict
@@ -26,6 +27,7 @@ from .jobs import JobStore, SpecError
 from .resources import Backend, Unavailable
 
 MAX_TASKS = 2000
+log = logging.getLogger("hependpoints.iri")
 
 
 class Problem(Exception):
@@ -242,6 +244,8 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
             done = {"status": "completed", "result": {"output": work()}}
         except Refused as e:
             raise Problem(403, "Forbidden", str(e)) from None
+        except ValueError as e:                     # a bad argument (mode, compression, pattern)
+            raise Problem(400, "Bad Request", str(e)) from None
         except OSError as e:
             done = {"status": "failed", "result": {"error": f"{type(e).__name__}: {e.strerror or e}"}}
         tid = uuid.uuid4().hex
@@ -262,25 +266,28 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
     def fs_view(request: Request, resource_id: str, path: str = "", size: int = 5 * 1024 * 1024, offset: int = 0):
         return task(request, resource_id, "view", {"path": path}, lambda: files.view(path, size, offset))
 
-    def head_or_tail(request, resource_id, path, lines, bytes_, tail):
+    def head_or_tail(request, resource_id, path, lines, bytes_, tail, skip):
         if lines is not None and bytes_ is not None:
             raise Problem(400, "Bad Request", "give lines or bytes, not both")
         command = "tail" if tail else "head"
         if bytes_ is not None:
             return task(request, resource_id, command, {"path": path, "bytes": bytes_},
-                        lambda: files.bytes(path, bytes_, tail=tail))
+                        lambda: files.bytes(path, bytes_, tail=tail, skip=skip))
         n = 10 if lines is None else lines
-        return task(request, resource_id, command, {"path": path, "lines": n}, lambda: files.lines(path, n, tail=tail))
+        return task(request, resource_id, command, {"path": path, "lines": n},
+                    lambda: files.lines(path, n, tail=tail, skip=skip))
 
     @app.get(f"{PREFIX}/filesystem/head/{{resource_id}}", dependencies=auth)
     def fs_head(request: Request, resource_id: str, path: str = "", lines: Optional[int] = Query(None, ge=0),
-                bytes: Optional[int] = Query(None, ge=0)):  # noqa: A002 -- the specification's name
-        return head_or_tail(request, resource_id, path, lines, bytes, tail=False)
+                bytes: Optional[int] = Query(None, ge=0),  # noqa: A002 -- the specification's name
+                skipTrailing: bool = False):
+        return head_or_tail(request, resource_id, path, lines, bytes, tail=False, skip=skipTrailing)
 
     @app.get(f"{PREFIX}/filesystem/tail/{{resource_id}}", dependencies=auth)
     def fs_tail(request: Request, resource_id: str, path: str = "", lines: Optional[int] = Query(None, ge=0),
-                bytes: Optional[int] = Query(None, ge=0)):  # noqa: A002
-        return head_or_tail(request, resource_id, path, lines, bytes, tail=True)
+                bytes: Optional[int] = Query(None, ge=0),  # noqa: A002
+                skipHeading: bool = False):
+        return head_or_tail(request, resource_id, path, lines, bytes, tail=True, skip=skipHeading)
 
     @app.get(f"{PREFIX}/filesystem/stat/{{resource_id}}", dependencies=auth)
     def fs_stat(request: Request, resource_id: str, path: str = "", dereference: bool = False):
@@ -299,10 +306,69 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
         data = await file.read()
         return task(request, resource_id, "upload", {"path": path}, lambda: files.upload(path, data))
 
+    @app.get(f"{PREFIX}/filesystem/download/{{resource_id}}", dependencies=auth)
+    def fs_download(request: Request, resource_id: str, path: str = ""):
+        return task(request, resource_id, "download", {"path": path}, lambda: files.download(path))
+
+    @app.get(f"{PREFIX}/filesystem/checksum/{{resource_id}}", dependencies=auth)
+    def fs_checksum(request: Request, resource_id: str, path: str = ""):
+        return task(request, resource_id, "checksum", {"path": path}, lambda: files.checksum(path))
+
+    @app.get(f"{PREFIX}/filesystem/file/{{resource_id}}", dependencies=auth)
+    def fs_file(request: Request, resource_id: str, path: str = ""):
+        return task(request, resource_id, "file", {"path": path}, lambda: files.file(path))
+
+    @app.delete(f"{PREFIX}/filesystem/rm/{{resource_id}}", dependencies=auth)
+    def fs_rm(request: Request, resource_id: str, path: str = ""):
+        def work():
+            done = files.rm(path)
+            log.info("filesystem rm: %s", done)     # every removal is in the service log
+            return done
+        return task(request, resource_id, "rm", {"path": path}, work)
+
+    def source(body: dict) -> str:
+        return body.get("path") or body.get("source_path") or ""
+
+    def need(body: dict, key: str) -> str:
+        if not body.get(key):
+            raise Problem(422, "Unprocessable Entity", f"the body needs {key}")
+        return body[key]
+
+    @app.post(f"{PREFIX}/filesystem/cp/{{resource_id}}", dependencies=auth)
+    def fs_cp(request: Request, resource_id: str, body: dict = Body(...)):
+        src, dst = source(body), need(body, "target_path")
+        return task(request, resource_id, "cp", {"path": src, "target_path": dst},
+                    lambda: files.cp(src, dst, bool(body.get("dereference", False))), 201)
+
+    @app.post(f"{PREFIX}/filesystem/mv/{{resource_id}}", dependencies=auth)
+    def fs_mv(request: Request, resource_id: str, body: dict = Body(...)):
+        src, dst = source(body), need(body, "target_path")
+        return task(request, resource_id, "mv", {"path": src, "target_path": dst}, lambda: files.mv(src, dst), 201)
+
+    @app.post(f"{PREFIX}/filesystem/symlink/{{resource_id}}", dependencies=auth)
+    def fs_symlink(request: Request, resource_id: str, body: dict = Body(...)):
+        src, link = source(body), need(body, "link_path")
+        return task(request, resource_id, "symlink", {"path": src, "link_path": link},
+                    lambda: files.symlink(src, link), 201)
+
+    @app.post(f"{PREFIX}/filesystem/compress/{{resource_id}}", dependencies=auth)
+    def fs_compress(request: Request, resource_id: str, body: dict = Body(...)):
+        src, dst = source(body), need(body, "target_path")
+        return task(request, resource_id, "compress", {"path": src, "target_path": dst},
+                    lambda: files.compress(src, dst, body.get("match_pattern"), bool(body.get("dereference", False)),
+                                           body.get("compression") or "gzip"), 201)
+
+    @app.post(f"{PREFIX}/filesystem/extract/{{resource_id}}", dependencies=auth)
+    def fs_extract(request: Request, resource_id: str, body: dict = Body(...)):
+        src, dst = source(body), need(body, "target_path")
+        return task(request, resource_id, "extract", {"path": src, "target_path": dst},
+                    lambda: files.extract(src, dst, body.get("compression") or "gzip"), 201)
+
     @app.api_route(f"{PREFIX}/filesystem/{{command}}/{{resource_id}}", methods=["GET", "POST", "PUT", "DELETE"],
                    dependencies=auth)
     def fs_missing(command: str, resource_id: str):
-        if command in ("ls", "view", "head", "tail", "stat", "mkdir", "upload"):
+        if command in ("ls", "view", "head", "tail", "stat", "mkdir", "upload", "download", "checksum", "file", "rm",
+                       "cp", "mv", "symlink", "compress", "extract"):
             raise Problem(405, "Method Not Allowed", f"filesystem/{command} is offered, with another method")
         raise Problem(501, "Not Implemented", f"filesystem/{command} is not offered by this service")
 
