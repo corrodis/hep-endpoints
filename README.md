@@ -102,12 +102,14 @@ dependency lines are part of the job file, so they are part of the request's ide
 | `hub` | `HEPEP_EAF_HUB` | default `https://analytics-hub.fnal.gov` |
 | `linger_s` | `HEPEP_EAF_LINGER_S` (or `EAF_LINGER_S`) | idle time before the server is stopped (default 120 s) |
 | `max_age_s` | `HEPEP_EAF_MAX_AGE_S` (or `EAF_MAX_AGE_S`) | server lifetime, if the hub enforces one |
+| `slices` | `HEPEP_EAF_SLICES` | GPU slices to try, in order (default `2g.20gb,1g.10gb`; `4g.40gb` only when listed or asked for) |
+| `slice_timeout_s` | `HEPEP_EAF_SLICE_TIMEOUT_S` | how long one slice may take to start before the next is tried (default 180 s) |
 | `cpu_profile` | `HEPEP_EAF_CPU_PROFILE` | spawner profile of a CPU server (default: the hub's FIFE CPU profile) |
 | `cpu_image` | `HEPEP_EAF_CPU_IMAGE` | image of a CPU server (default `AL9-pixi`) |
 | `take_over` | `HEPEP_EAF_TAKE_OVER` | `1`: also stop servers this endpoint did not start (default off) |
 
 A job that asks for no GPU (`gpus=0`) runs on a CPU server, a GPU job on a MIG slice; a CPU job also runs on a GPU
-server that is already up. One job runs at a time on the user's single server; later submits queue and launch on
+server that is already up. `Resources(gpus=1, gpu_type="1g.10gb")` asks for exactly that slice. One job runs at a time on the user's single server; later submits queue and launch on
 later `status` calls. When a `status` call (or `after_results`) sees the last job end, the server is stopped once
 `linger_s` has passed: at once if it already has, otherwise by a detached `stop-idle --wait` watcher, so a caller
 that stops polling does not leave the server running.

@@ -102,7 +102,7 @@ def wait_done(ep, h, timeout=20):
 
 def test_slice_fallback_and_no_capacity(tmp_path):
     hub = FakeHub(available=("1g.10gb",), run=False)
-    ep, _ = make(tmp_path, hub)
+    ep, _ = make(tmp_path, hub, slices=("4g.40gb", "2g.20gb", "1g.10gb"))
     ep.submit("p1", "true\n", Resources(gpus=1, minutes=5))
     assert hub.starts == ["4g.40gb", "2g.20gb", "1g.10gb"] and hub.stops == 2      # the two stuck spawns cancelled
     assert ep.state.get("p1").resources["slice"] == "1g.10gb"
@@ -419,7 +419,7 @@ def test_a_gpu_job_replaces_our_idle_cpu_server(tmp_path, watchers):
     (ep._dir("c") / "job.pid").write_text("1"); (ep._dir("c") / "job.done").write_text("exit=0\n")
     assert ep.status("c").state == "completed" and hub.srv is not None             # lingering CPU server
     ep.submit("g", "true\n", Resources(gpus=1, minutes=5))
-    assert hub.starts == ["cpu", "4g.40gb", "2g.20gb"] and hub.stops == 2           # CPU stopped, 40gb not free
+    assert hub.starts == ["cpu", "2g.20gb"] and hub.stops == 1                       # the CPU server stopped
     assert ep.state.get("g").resources["slice"] == "2g.20gb" and ep.owns(hub.srv)
 
 
@@ -449,3 +449,50 @@ def test_kind_of():
     assert kind_of({"user_options": {"imagegpu": "something-40gb"}}) == "gpu"
     assert kind_of({"user_options": {"profile": "fife-sl7-unpriv-interactive-htcondor", "imagecpu": "AL9"}}) == "cpu"
     assert kind_of({"user_options": {}}) == "cpu" and kind_of(None) == "cpu"
+
+
+def test_default_slice_order_never_takes_the_largest(tmp_path):
+    hub = FakeHub(available=("4g.40gb",), run=False)
+    ep, clock = make(tmp_path, hub)
+    assert ep.slices == ("2g.20gb", "1g.10gb") and ep.slice_timeout_s == 60      # min(180, start_timeout_s)
+    t0 = clock.t
+    with pytest.raises(EndpointError, match="no slice of \\['2g.20gb', '1g.10gb'\\] started within 60 s"):
+        ep.submit("g", "true\n", Resources(gpus=1, minutes=5))
+    assert hub.starts == ["2g.20gb", "1g.10gb"] and clock.t - t0 < 2 * (60 + 2 * ep.poll_s)
+
+
+def test_slice_settings_from_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEPEP_EAF_SLICES", "1g.10gb, 4g.40gb")
+    monkeypatch.setenv("HEPEP_EAF_SLICE_TIMEOUT_S", "30")
+    ep, _ = make(tmp_path, FakeHub())
+    assert ep.slices == ("1g.10gb", "4g.40gb") and ep.slice_timeout_s == 30
+    monkeypatch.setenv("HEPEP_EAF_SLICES", "1g.10gb,8g.80gb")
+    with pytest.raises(EndpointError, match="unknown slices"):
+        make(tmp_path / "b", FakeHub())
+
+
+def test_a_job_can_ask_for_one_slice(tmp_path, watchers):
+    hub = FakeHub(available=("1g.10gb", "2g.20gb", "4g.40gb"), run=False)
+    ep, _ = make(tmp_path, hub, linger_s=600)
+    with pytest.raises(EndpointError, match="not a slice"):
+        ep.submit("x", "true\n", Resources(gpus=1, gpu_type="a100", minutes=5))
+    ep.submit("big", "true\n", Resources(gpus=1, gpu_type="4g.40gb", minutes=5))
+    assert hub.starts == ["4g.40gb"] and ep.state.get("big").resources["slice"] == "4g.40gb"
+    (ep._dir("big") / "job.pid").write_text("1"); (ep._dir("big") / "job.done").write_text("exit=0\n")
+    assert ep.status("big").state == "completed"
+    ep.submit("any", "true\n", Resources(gpus=1, minutes=5))                    # no size asked: the 40gb server
+    assert hub.starts == ["4g.40gb"] and ep.state.get("any").resources["slice"] == "4g.40gb"
+    (ep._dir("any") / "job.pid").write_text("2"); (ep._dir("any") / "job.done").write_text("exit=0\n")
+    assert ep.status("any").state == "completed"
+    ep.submit("small", "true\n", Resources(gpus=1, gpu_type="1g.10gb", minutes=5))   # ours, wrong size: replaced
+    assert hub.starts == ["4g.40gb", "1g.10gb"] and hub.stops == 1
+
+
+def test_a_slice_started_by_hand_of_another_size_refuses_the_job(tmp_path):
+    hub = FakeHub(run=False)
+    by_hand(hub)                                                                   # a 2g.20gb server
+    ep, _ = make(tmp_path, hub)
+    with pytest.raises(EndpointError, match=r"\(2g.20gb\) that this endpoint did not start.*needs 1g.10gb"):
+        ep.submit("s", "true\n", Resources(gpus=1, gpu_type="1g.10gb", minutes=5))
+    ep.submit("t", "true\n", Resources(gpus=1, gpu_type="2g.20gb", minutes=5))
+    assert hub.starts == [] and hub.stops == 0
