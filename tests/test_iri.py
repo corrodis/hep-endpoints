@@ -407,7 +407,9 @@ def test_files_download_checksum_and_type(svc):
     b.write_bytes(bytes(range(256)))
     out = lambda call, path: svc.output(svc.get(f"filesystem/{call}/eaf-storage", params={"path": str(path)}))
     assert out("download", f) == "hello\n"
-    assert out("download", b).startswith("data:application/octet-stream;base64,")
+    r = svc.get("filesystem/download/eaf-storage", params={"path": str(b)})           # binary: fails, as at NERSC
+    task = svc.get(f"task/{r.json()['task_id']}").json()
+    assert task["status"] == "failed" and "not UTF-8 text" in task["result"]["error"]
     import hashlib
     assert out("checksum", f) == {"algorithm": "SHA-256", "checksum": hashlib.sha256(b"hello\n").hexdigest()}
     assert "text" in out("file", f).lower() and "directory" in out("file", svc.work).lower()

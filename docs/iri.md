@@ -22,8 +22,8 @@ document (`application/problem+json`).
 Every call except the status group needs the token (see Login). Nothing leaves the roots: a path is checked after
 following its links, and `cp`/`compress` with `dereference` refuse links that lead out; `extract` refuses members
 that would land outside the target. `rm` removes a file, a link (never what it points to) or a whole directory, never
-a root itself; each removal is in the service log. `download` gives a file of at most 5 MB as text, or as a
-`data:` URL when it is not text. Interactive documentation: `/api/v1/docs`, `/api/v2/docs`.
+a root itself; each removal is in the service log. `download` gives a text file of at most 5 MB; as at NERSC, a binary file
+cannot be downloaded (the task fails). Interactive documentation: `/api/v1/docs`, `/api/v2/docs`.
 
 ### v2
 

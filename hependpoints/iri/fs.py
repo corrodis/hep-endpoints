@@ -5,7 +5,6 @@ answers 403); anything the filesystem itself refuses raises OSError (the caller 
 """
 from __future__ import annotations
 
-import base64
 import datetime as dt
 import grp
 import hashlib
@@ -149,15 +148,15 @@ class Files:
         return str(p)
 
     def download(self, path: str) -> str:
-        """A small file whole: its text, or a data: URL (base64) when it is not UTF-8 text."""
+        """A small file whole, as text. As at NERSC, a file that is not UTF-8 text cannot be downloaded (the
+        specification gives the result as a string and says nothing about binary files): the task fails."""
         p = self.resolve(path)
         if p.stat().st_size > MAX_BYTES:
             raise Refused(f"{path} is larger than {MAX_BYTES} bytes; read it in parts with view")
-        data = p.read_bytes()
         try:
-            return data.decode("utf-8")
+            return p.read_bytes().decode("utf-8")
         except UnicodeDecodeError:
-            return "data:application/octet-stream;base64," + base64.b64encode(data).decode()
+            raise OSError(f"{path} is not UTF-8 text; download gives text only") from None
 
     def checksum(self, path: str) -> dict:
         h = hashlib.sha256()
