@@ -222,3 +222,22 @@ def test_the_amsc_toolkit_runs_a_job(served, tmp_path, monkeypatch, version):
     assert not (d / "moved.txt").exists()
     fs.download("eaf-storage", remote_path=str(d / "out.log"), local_path=str(tmp_path / "back.log"))
     assert (tmp_path / "back.log").read_text() == f"hello from {d}\n"
+
+
+def test_the_toolkit_example_runs(served, tmp_path):
+    """examples/amsc_toolkit_job.py, as the user runs it against the real EAF, here against the fake hub."""
+    pytest.importorskip("amscrot")
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    example = Path(__file__).resolve().parent.parent / "examples" / "amsc_toolkit_job.py"
+    env = {**os.environ, "IRI_TOKEN": TOKEN, "IRI_BASE": served.base}
+    work = served.work / "check"
+    work.mkdir()
+    r = subprocess.run([sys.executable, str(example), str(work)], env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    for line in ("toolkit speaks IRI v2", "job completed", "stdout: hello from", "compress: completed",
+                 "extract: completed", "rm of the unpacked directory: gone"):
+        assert line in r.stdout, r.stdout
+    assert not (tmp_path / "home" / ".amscrot").exists()          # the example keeps its credentials in work
