@@ -2,8 +2,8 @@
 
 A per-user service on localhost that speaks the [IRI Facility API](https://github.com/doe-iri/iri-facility-api-docs),
 v1 at `/api/v1` and v2 at `/api/v2`, and runs the jobs through a hep-endpoints endpoint, so an IRI client runs a job here as it would at a DOE facility.
-It is not a facility service of any site. Backends (`HEPEP_IRI_BACKEND`): `eaf` (the default) and `local` (the
-machine the service runs on), or both in one service (`eaf,local`): one facility with several compute resources, as
+It is not a facility service of any site. Backends (`HEPEP_IRI_BACKEND`): `eaf` (the default), `local` (the
+machine the service runs on) and `grid` (the FNAL grid through jobsub), or several in one service (`eaf,local,grid`): one facility with several compute resources, as
 a client sees a DOE facility. The IRI code uses only the endpoint interface, so others can be added.
 
 ## Calls
@@ -69,6 +69,25 @@ from `HEPEP_CORES`/`OMP_NUM_THREADS`; its memory share (default 2 GB) is its add
 not fit what is free waits as `queued`; one that exceeds the whole budget, or asks for a GPU, is refused. In agent
 mode jobs run contained, with a `/proc` of their own.
 
+## The grid
+
+With the `grid` backend the service offers `grid`: one IRI job is one grid job (`hependpoints.jobsub`), under the
+Analysis role. A grid is built for many jobs and this service is not yet trusted with many, so everything is capped
+(`HEPEP_GRID_*`, see `hependpoints.iri.grid`): by default 5 unfinished jobs at once, 20 in 24 hours, 1 core and 4 GB
+per job, 8 hours at most. `HEPEP_GRID_DRY_RUN=1` submits nothing and fails each job with the `jobsub_submit` line it
+would have run; while the stop file (`<state>/grid/STOP`) exists nothing is submitted and the resource is `down`.
+
+A worker does not see the service's files. The job's directory (required, at most 100 MB) is packed, put on dCache
+scratch, unpacked on the worker, and its state at the end is unpacked over the original when the job has ended; every
+path of the description must lie in it. So files appear when the job ends, not while it runs, and large data does not
+belong in the directory: a job writes it to dCache itself. An idle job is `queued`, with the queue's state in its
+status; the queue is asked about a job once a minute.
+
+The service never obtains credentials: the user's grid token must be valid in the shell that starts it (a vault
+token lasts days; jobsub renews the short bearer tokens from it). There is no agent mode on the grid yet. The
+production tools of an experiment (naming, declaring outputs, recovery of large campaigns) are a different thing and
+stay where they are; this is for a job that an IRI client describes.
+
 ## From a job description to a command
 
 An IRI job names an executable and its arguments; a client that wants a script uploads it and runs `/bin/bash
@@ -123,7 +142,7 @@ Environment variables or lines of a preset (`HEPEP_PRESET`, see the README):
 
 | Variable | Meaning |
 |---|---|
-| `HEPEP_IRI_BACKEND` | `eaf` (default), `local`, or both: `eaf,local` |
+| `HEPEP_IRI_BACKEND` | `eaf` (default), `local`, `grid`, or several: `eaf,local,grid` |
 | `HEPEP_IRI_HOST`, `HEPEP_IRI_PORT` | where to listen (default `127.0.0.1`, `8460`) |
 | `HEPEP_IRI_TOKEN_FILE` | the service's bearer token (default `<state root>/iri/token`, written at the first start) |
 | `HEPEP_IRI_ROOTS` | directories the filesystem calls may touch, `:`-separated; must be mounted at the same path in the EAF servers |

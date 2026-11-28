@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shlex
+import tarfile
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from .. import EndpointError, JobStatus, Resources
+from . import remote
 from .resources import ComputeResource
 
 FINAL = ("completed", "failed", "canceled")
@@ -118,7 +120,18 @@ def plan(resource: ComputeResource, spec: dict, workspace: Optional[Path] = None
         if workspace is not None and spec.get(key) and not inside(spec[key], workspace):
             raise SpecError(f"{key} {spec[key]} is outside the workspace {workspace}, the only storage an agent job "
                             "sees")
-    if resource.shared_fs and spec.get("directory") and not os.path.isdir(spec["directory"]):
+    if not resource.shared_fs:
+        # the job does not see the service's files: its directory is carried to it and back (see .remote), so there
+        # must be one, and every path of the description must lie in it
+        if not spec.get("directory"):
+            raise SpecError(f"a job on {resource.id} needs a directory: it is carried to the job and back")
+        spec = {**spec, "stdout_path": spec.get("stdout_path") or os.path.join(spec["directory"], "stdout.txt"),
+                "stderr_path": spec.get("stderr_path") or os.path.join(spec["directory"], "stderr.txt")}
+        for key in PATH_KEYS:
+            if spec.get(key) and not inside(spec[key], Path(spec["directory"])):
+                raise SpecError(f"{key} {spec[key]} is outside the job's directory, the only files a job on "
+                                f"{resource.id} gets")
+    if spec.get("directory") and not os.path.isdir(spec["directory"]):
         raise SpecError(f"the directory {spec['directory']} does not exist")
 
     res = spec.get("resources") or {}
@@ -138,23 +151,30 @@ def plan(resource: ComputeResource, spec: dict, workspace: Optional[Path] = None
         minutes=max(1, math.ceil(seconds / 60)),
     )
 
-    q = shlex.quote
+    if resource.shared_fs:
+        q = where = shlex.quote
+    else:                                   # paths become relative to the job's own copy of the directory
+        q, top = shlex.quote, os.path.realpath(spec["directory"])
+
+        def where(path: str) -> str:
+            rel = os.path.relpath(os.path.realpath(path), top)
+            return f'"${remote.WORK}"' + ("" if rel == "." else "/" + shlex.quote(rel))
     lines = []
     if spec.get("directory"):
-        lines.append(f"cd {q(spec['directory'])} || exit 1")
+        lines.append(f"cd {where(spec['directory'])} || exit 1")
     for name, value in (spec.get("environment") or {}).items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             raise SpecError(f"{name!r} is not a name for an environment variable")
         lines.append(f"export {name}={q(str(value))}")
     if spec.get("pre_launch"):
-        lines.append(f"source {q(spec['pre_launch'])}")
+        lines.append(f"source {where(spec['pre_launch'])}")
     cmd = " ".join(q(str(a)) for a in [exe, *(spec.get("arguments") or [])])
     for key, op in (("stdin_path", "<"), ("stdout_path", ">"), ("stderr_path", "2>")):
         if spec.get(key):
-            cmd += f" {op} {q(spec[key])}"
+            cmd += f" {op} {where(spec[key])}"
     lines += [cmd, "rc=$?"]
     if spec.get("post_launch"):
-        lines.append(f"source {q(spec['post_launch'])}")
+        lines.append(f"source {where(spec['post_launch'])}")
     lines.append("exit $rc")
     return "\n".join(lines) + "\n", resources
 
@@ -164,6 +184,7 @@ class JobStore:
                  clock: Callable[[], float] = time.time, project: str = "", workspace: Optional[Path] = None):
         self.resources: Dict[str, ComputeResource] = {r.id: r for r in resources}
         self.project = project
+        self._asked: Dict[str, float] = {}          # when each job's endpoint was last asked (poll_s)
         self.workspace = workspace                  # agent mode: every job contained, in the workspace
         if workspace is not None and any(r.contain is None for r in resources):
             raise ValueError("agent mode needs a containment for every compute resource")
@@ -215,6 +236,14 @@ class JobStore:
             except EndpointError as e:
                 raise SpecError(str(e)) from None
         now = self.clock()
+        here = [j for j in self.jobs.values() if j.resource_id == resource_id]
+        active = sum(j.state not in FINAL for j in here)
+        if resource.max_active and active >= resource.max_active:
+            raise SpecError(f"{resource_id} takes {resource.max_active} unfinished jobs at once, and has {active}; "
+                            "wait for one to end or cancel one")
+        today = sum(now - j.created < 86400 for j in here)
+        if resource.max_per_day and today >= resource.max_per_day:
+            raise SpecError(f"{resource_id} takes {resource.max_per_day} jobs in 24 hours, and has had {today}")
         notes = ignored(spec, self.project)
         job = Job(id="j" + uuid.uuid4().hex[:12], resource_id=resource_id, spec=spec, script=script,
                   resources=asdict(resources), created=now, time=now, meta={"ignored": notes} if notes else {})
@@ -280,24 +309,51 @@ class JobStore:
                 pass
 
     def _work(self, job: Job) -> None:
-        ep = self.resources[job.resource_id].endpoint
+        resource = self.resources[job.resource_id]
+        ep = resource.endpoint
         if job.cancel and not job.handed:
             return self._set(job, "canceled", "canceled before it was launched")
         if not job.handed:
             self._set(job, "queued", "handed to the endpoint")
-            contain = self.resources[job.resource_id].contain if self.workspace is not None else None
+            contain = resource.contain if self.workspace is not None else None
             extra = {"contain": contain} if contain is not None else {}
-            rec = ep.submit(job.id, job.script, Resources(**job.resources), **extra)
+            script = job.script
+            if not resource.shared_fs:              # the job's directory travels to it (see .remote)
+                if "staged" not in job.meta:
+                    tar = self.dir / f"{job.id}.in.tar"
+                    sha, size = remote.pack(job.spec["directory"], tar, resource.stage_limit_mb)
+                    staged = ep.stage_file(str(tar), "jobdir", f"{job.id}.tar", sha, size)
+                    with self._lock:
+                        job.meta["staged"] = staged
+                        self._save(job)
+                    tar.unlink(missing_ok=True)
+                script = remote.wrap(ep, job.meta["staged"], job.script)
+            rec = ep.submit(job.id, script, Resources(**job.resources), **extra)
             with self._lock:
                 job.handed = True
-                job.meta["log"] = str(Path(rec.remote_dir) / "job.log")
+                job.meta["log"] = (str(Path(rec.remote_dir) / "job.log") if resource.shared_fs
+                                   else str(self.dir / f"{job.id}.log"))
                 self._save(job)
+        elif resource.poll_s and self.clock() - self._asked.get(job.id, 0.0) < resource.poll_s and not (
+                job.cancel and not job.cancel_sent):
+            return                                  # asked a moment ago: a queue far away is not asked every pass
         if job.cancel and not job.cancel_sent:
             ep.cancel(job.id)
             with self._lock:
                 job.cancel_sent = True
                 self._save(job)
         js: JobStatus = ep.status(job.id)
+        self._asked[job.id] = self.clock()
+        if js.state != "working" and not resource.shared_fs and not job.meta.get("returned"):
+            try:                                    # the results come home before the job is reported as ended
+                remote.bring_back(ep, job.id, job.spec["directory"], self.dir / f"{job.id}.log")
+                note = ""
+            except (EndpointError, OSError, tarfile.TarError) as e:
+                note = f"; its files could not be brought back: {e}"[:200]
+            with self._lock:
+                job.meta["returned"] = True
+                self._save(job)
+            js = JobStatus(js.state, (js.message or "") + note, js.site_state, js.job_id, exit_code=js.exit_code)
         if js.state == "working":
             self._set(job, "queued" if js.queued else "active", js.message, server=js.site_state)
         elif js.state == "completed":

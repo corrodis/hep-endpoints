@@ -25,6 +25,10 @@ class ComputeResource:
     group: str = ""
     alive: Optional[Callable[[], bool]] = None      # is it up (for status/resources); None: not known
     contain: Optional[Containment] = None           # agent mode: how its jobs are contained
+    poll_s: float = 0.0                   # ask the endpoint about a job at most this often (0: every pass)
+    max_active: int = 0                   # unfinished jobs here at once (0: no limit)
+    max_per_day: int = 0                  # jobs submitted here in 24 hours (0: no limit)
+    stage_limit_mb: float = 100.0         # shared_fs False: largest job directory carried to the job and back
 
 
 @dataclass(frozen=True)

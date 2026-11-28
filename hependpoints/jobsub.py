@@ -402,7 +402,7 @@ class JobsubEndpoint:
         st = parse_queue(q, rec.job_id)
         cancelled = read_json(self._sidecar("cancelled", handle)) is not None
         if st in QUEUE_WORKING:
-            return JobStatus("working", QUEUE_WORKING[st], st, rec.job_id), True
+            return JobStatus("working", QUEUE_WORKING[st], st, rec.job_id, queued=(st == "I")), True
         if st == "H":
             if self.held_is_failed:
                 return self._finish(rec, JobStatus("failed", "held (still in the queue; jobsub_rm to remove)",
@@ -413,7 +413,8 @@ class JobsubEndpoint:
         if done is not None:
             code = done.decode(errors="replace").strip().split("=")[-1]
             state = "completed" if code == "0" else ("cancelled" if cancelled else "failed")
-            return self._finish(rec, JobStatus(state, f"exit {code}", st or "", rec.job_id)), False
+            return self._finish(rec, JobStatus(state, f"exit {code}", st or "", rec.job_id,
+                                               exit_code=int(code) if code.isdigit() else None)), False
         if cancelled:
             return self._finish(rec, JobStatus("cancelled", "cancelled (no exit record)", st or "",
                                                rec.job_id)), False

@@ -107,6 +107,13 @@ endpoint with staged inputs and a shipped image, and confirmed:
 - the sandbox fallback: the worker had no /dev/fuse, the SIF failed to mount, the sandbox build took seconds and the
   job ran from it, with /cvmfs bound into the nested container.
 
+## Used by the IRI service
+
+`hependpoints.iri.grid` puts this endpoint behind the IRI resource `grid`, with caps on jobs and resources, a dry
+run and a stop file, and carries each job's directory to the worker and back (`hependpoints.iri.remote`, through
+`stage_file` and the job's `out/`). An idle job is reported with `JobStatus.queued`, and an ended one with its
+`exit_code`.
+
 ## Not exercised against a real grid
 
 Still unchecked on a real grid: `--tar-file-name` / the dropboxes, `--singularity-image`, `--gpu` and
