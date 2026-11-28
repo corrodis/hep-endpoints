@@ -85,6 +85,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 from . import EndpointError, JobRecord, JobStatus, Resources, StateDir, site, spec_sha
+from . import detached
 from .apptainer import Containment
 from .environment import DEFAULT as DEFAULT_ENVIRONMENT, JobEnvironment
 
@@ -414,25 +415,15 @@ class EAFEndpoint:
         """The line typed into a server terminal: one detached process group (setsid), its leader's pid in job.pid
         for cancel, a watchdog for the wall time, and the exit code in job.done (143 on TERM, with a marker telling
         a cancel from a timeout). With `contain`, the job script runs in its container, which sees d/box."""
-        q = {k: shlex.quote(str(d / k)) for k in ("job.sh", "job.log", "job.pid", "job.done", "timedout", "job.alive",
-                                                    "cancelled")}
-        # job.done is written whole (a temporary file renamed), so a reader never sees it half written; a cancel that
-        # came before the pid existed left the "cancelled" marker, which the job checks right after writing its pid
-        done = lambda rc: f"echo exit={rc} > {q['job.done']}.tmp && mv {q['job.done']}.tmp {q['job.done']}"  # noqa: E731
         wall = max(1, int(resources.minutes)) * 60
-        run = f"bash {q['job.sh']}"
+        run = None
         if contain is not None:
             box = d / "box"
             c = contain.but(rw=contain.rw + (str(box),), gpu=bool(resources.gpus))
             # nproc inside a container without /proc sees the whole machine, not the server: measured outside
             run = c.shell(["bash", str(box / "job.sh")], home=str(box / "home"), tmp=str(box / "tmp"),
                           outside={"HEPEP_CORES": "$(nproc)", "OMP_NUM_THREADS": "$(nproc)"})
-        inner = (f"trap {shlex.quote(done(143) + '; exit 143')} TERM; echo $$ > {q['job.pid']}; "
-                 f"[ -e {q['cancelled']} ] && {{ {done(143)}; exit 143; }}; "
-                 f"( sleep {wall}; echo 1 > {q['timedout']}; kill -TERM -- -$$ ) & w=$!; "
-                 f"( while :; do date +%s > {q['job.alive']}; sleep 60; done ) & hb=$!; "
-                 f"{run}; rc=$?; kill $w $hb 2>/dev/null; {done('$rc')}")
-        return f"setsid nohup bash -c {shlex.quote(inner)} > {q['job.log']} 2>&1 < /dev/null &"
+        return detached.line(d, wall, run)
 
     def header(self, d: Path) -> str:
         return (f"#!/bin/bash\nexport {self.env.job_dir_var}={shlex.quote(str(d))} "

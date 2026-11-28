@@ -28,7 +28,6 @@ EAF server refuses to mount a new one, and binding its own would expose the envi
 from __future__ import annotations
 
 import hmac
-import os
 import sys
 import time
 import urllib.request
@@ -36,8 +35,8 @@ from pathlib import Path
 from typing import Callable
 
 from .. import EndpointError, site
-from ..apptainer import DEFAULT_APPTAINER, Containment
 from ..eaf import EAFEndpoint
+from .agent import agent_token_check, containment, ready_check
 from .config import Settings
 from .resources import Backend, ComputeResource, StorageResource, Unavailable
 
@@ -62,34 +61,6 @@ def alive_check(hub: str, ttl_s: float = 60.0) -> Callable[[], bool]:
     return alive
 
 
-def containment(cfg: Settings) -> Containment:
-    """The agent jobs' container: the workspace read-write, /cvmfs and the Spack cache read-only, no /proc."""
-    image = site.setting("HEPEP_CONTAIN_IMAGE")
-    if not image:
-        raise site.SiteConfigError("agent mode needs HEPEP_CONTAIN_IMAGE, the image agent jobs run in (prepare it "
-                                   "with: hepep-iri prepare)")
-    ro = [p for p in (site.setting("HEPEP_CONTAIN_RO", "/cvmfs") or "").split(":") if p.strip()]
-    env = []
-    cache = site.setting("HEPEP_CONTAIN_SPACK_CACHE")
-    if cache:
-        ro.append(cache)
-        env.append(("SPACK_USER_CACHE_PATH", cache))
-    return Containment(image=image, apptainer=site.setting("HEPEP_CONTAIN_APPTAINER", DEFAULT_APPTAINER),
-                       rw=(str(cfg.agent_workspace),), ro=tuple(ro), env=tuple(env), mount_proc=False)
-
-
-def agent_token_check(token_file: Path) -> Callable[[str], bool]:
-    def check(token: str) -> bool:
-        try:
-            if os.stat(token_file).st_mode & 0o077:
-                raise Unavailable(f"{token_file} is readable by others; chmod 600 it")
-            real = token_file.read_text().strip()
-        except OSError as e:
-            raise Unavailable(f"the agent token file {token_file}: {e.strerror}") from None
-        return bool(real) and hmac.compare_digest(token.encode(), real.encode())
-    return check
-
-
 def build(cfg: Settings, endpoint: EAFEndpoint = None) -> Backend:
     ep = endpoint or EAFEndpoint(state_dir=cfg.state / "eaf", idle_stop="inline",
                                  server_name=site.setting("HEPEP_EAF_SERVER_NAME", SERVER_NAME),
@@ -111,7 +82,7 @@ def build(cfg: Settings, endpoint: EAFEndpoint = None) -> Backend:
             raise Unavailable(str(e)) from None
         return hmac.compare_digest(token.encode(), real.encode())
 
-    contain = containment(cfg) if cfg.agent else None
+    contain = containment(cfg, mount_proc=False) if cfg.agent else None
 
     compute = (
         ComputeResource("eaf-cpu", ep, "A CPU server of the Elastic Analysis Facility (8 cores when tested); one job at a time.", group=GROUP),
@@ -130,17 +101,8 @@ def build(cfg: Settings, endpoint: EAFEndpoint = None) -> Backend:
                        notes={"token_hint": "Send the EAF hub token (the one in HEPEP_EAF_TOKEN_FILE) as the bearer "
                                             "token.", "startup_check": lambda: ep.hub._token()})
 
-    def agent_ready() -> None:
-        ep.hub._token()                             # the service itself still talks to the hub
-        for what, path in (("the workspace", cfg.agent_workspace), ("the image", Path(contain.image)),
-                           ("the agent token file", cfg.agent_token_file)):
-            if not path.exists():
-                raise EndpointError(f"agent mode: {what} {path} does not exist; run: hepep-iri prepare")
-        try:
-            agent_token_check(cfg.agent_token_file)("")     # private and readable
-        except Unavailable as e:
-            raise EndpointError(str(e)) from None
     return Backend(compute=compute, storage=storage, check_token=agent_token_check(cfg.agent_token_file),
                    alive=alive_check(hub_url) if hub_url else None, contain=contain,
                    notes={"token_hint": "Send the agent token (the one in HEPEP_IRI_AGENT_TOKEN_FILE) as the bearer "
-                                        "token.", "startup_check": agent_ready, "mode": "agent"})
+                                        "token.", "startup_check": ready_check(cfg, contain, ep.hub._token),
+                          "mode": "agent"})

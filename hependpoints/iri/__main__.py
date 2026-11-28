@@ -15,7 +15,7 @@ from .. import EndpointError, site
 from . import VERSIONS
 from .config import from_env
 
-BACKENDS = {"eaf": "hependpoints.iri.eaf"}
+BACKENDS = {"eaf": "hependpoints.iri.eaf", "local": "hependpoints.iri.local"}
 
 
 def build(cfg):

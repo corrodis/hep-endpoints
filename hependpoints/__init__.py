@@ -125,7 +125,13 @@ def _jobsub(**kw):
     return JobsubEndpoint(**kw)
 
 
-_REGISTRY: Dict[str, Callable[..., Endpoint]] = {"slurm_ssh": _slurm, "eaf": _eaf, "jobsub": _jobsub}
+def _local(**kw):
+    from .local import LocalEndpoint
+    return LocalEndpoint(**kw)
+
+
+_REGISTRY: Dict[str, Callable[..., Endpoint]] = {"slurm_ssh": _slurm, "eaf": _eaf, "jobsub": _jobsub,
+                                                 "local": _local}
 
 
 def register(name: str, factory: Callable[..., Endpoint]) -> None:

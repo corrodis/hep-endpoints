@@ -209,6 +209,12 @@ class JobStore:
         if resource is None:
             raise SpecError(f"{resource_id!r} is not a compute resource here; choose from {', '.join(self.resources)}")
         script, resources = plan(resource, spec, self.workspace, self.contain.image if self.contain else None)
+        admit = getattr(resource.endpoint, "admit_resources", None)
+        if admit is not None:
+            try:
+                admit(resources)                    # what the endpoint can never serve is refused now, with the reason
+            except EndpointError as e:
+                raise SpecError(str(e)) from None
         now = self.clock()
         notes = ignored(spec, self.project)
         job = Job(id="j" + uuid.uuid4().hex[:12], resource_id=resource_id, spec=spec, script=script,
