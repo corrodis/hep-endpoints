@@ -408,7 +408,7 @@ class JobsubEndpoint:
                 return self._finish(rec, JobStatus("failed", "held (still in the queue; jobsub_rm to remove)",
                                                    st, rec.job_id)), True
             return JobStatus("working", "held (a release policy may re-queue it; cancel to give up)", st,
-                             rec.job_id), True
+                             rec.job_id, queued=True), True         # held is waiting, not running
         done = self._read_output(rec.remote_dir + "/job.done")
         if done is not None:
             code = done.decode(errors="replace").strip().split("=")[-1]
