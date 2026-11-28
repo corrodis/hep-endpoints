@@ -251,7 +251,8 @@ class JobStore:
     def step(self) -> None:
         """One pass over the unfinished jobs, oldest first, then each endpoint's tick. Cancels go out first, so that a
         status check that frees the server does not launch a waiting job whose cancel is already asked for."""
-        for job in sorted((j for j in self.jobs.values() if j.state not in FINAL and j.cancel and j.handed
+        mine = [j for j in self.jobs.values() if j.resource_id in self.resources]   # not those of another backend
+        for job in sorted((j for j in mine if j.state not in FINAL and j.cancel and j.handed
                            and not j.cancel_sent), key=lambda j: j.created):
             try:
                 self.resources[job.resource_id].endpoint.cancel(job.id)
@@ -260,7 +261,7 @@ class JobStore:
                     self._save(job)
             except EndpointError as e:
                 self._set(job, job.state, f"the cancel failed, retried: {e}"[:300])
-        for job in sorted((j for j in self.jobs.values() if j.state not in FINAL), key=lambda j: j.created):
+        for job in sorted((j for j in mine if j.state not in FINAL), key=lambda j: j.created):
             try:
                 self._work(job)
             except EndpointError as e:

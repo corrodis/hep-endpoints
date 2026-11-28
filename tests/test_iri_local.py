@@ -104,3 +104,13 @@ def test_agent_mode_runs_jobs_contained_with_their_own_proc(tmp_path, monkeypatc
     outside = tmp_path / "elsewhere"
     outside.mkdir()
     assert svc.call("POST", "compute/job/local-cpu", json=job(outside)).status_code == 400
+
+
+def test_unfinished_jobs_of_another_backend_in_the_table_are_left_alone(tmp_path, monkeypatch):
+    svc = LocalService(tmp_path, monkeypatch)
+    from hependpoints.iri.jobs import Job
+    other = Job(id="jother", resource_id="eaf-cpu", spec={}, script="", resources={}, created=1.0, state="active",
+                handed=True, cancel=True)
+    svc.store.jobs[other.id] = other
+    svc.store.step()                                              # no KeyError, nothing done to it
+    assert svc.store.jobs["jother"].state == "active" and not svc.store.jobs["jother"].cancel_sent
