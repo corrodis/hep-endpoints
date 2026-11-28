@@ -7,7 +7,8 @@
     python3 iri_hello_job.py <directory under the service's storage roots> [resource] [--sleep S] [--cancel-after N]
                              [--script FILE]
 
-The resource is one of eaf-cpu (default), eaf-gpu, eaf-gpu-10gb, eaf-gpu-20gb, eaf-gpu-40gb. --sleep makes the job
+The resource is one the service lists, e.g. eaf-cpu (default), eaf-gpu-10gb or local-cpu; the files go to the
+storage resource it lists. --sleep makes the job
 sleep S seconds before it ends; --cancel-after cancels it N seconds after it became active; --script runs that local
 file instead of the built-in script. While the service is
 unreachable (restarted), the script waits for it, for up to five minutes.
@@ -87,11 +88,13 @@ def main():
     if "IRI_TOKEN" not in os.environ:
         sys.exit("set IRI_TOKEN")
     where, resource = os.path.abspath(a.directory), a.resource
+    storage = None
     for r in call("GET", "status/resources"):
         print(f"resource {r['id']:12} {r['resource_type']:8} {r['current_status']}")
-    output(call("POST", "filesystem/mkdir/eaf-storage", body={"path": where, "parent": True}))
+        storage = storage or (r["id"] if r["resource_type"].endswith("storage") else None)   # the files go there
+    output(call("POST", f"filesystem/mkdir/{storage}", body={"path": where, "parent": True}))
     body = open(a.script).read() if a.script else SCRIPT
-    output(call("POST", "filesystem/upload/eaf-storage", params={"path": f"{where}/run.sh"}, upload=(body + (f"sleep {a.sleep}\n" if a.sleep else "") + "echo ended: $(date +%T)\n").encode()))
+    output(call("POST", f"filesystem/upload/{storage}", params={"path": f"{where}/run.sh"}, upload=(body + (f"sleep {a.sleep}\n" if a.sleep else "") + "echo ended: $(date +%T)\n").encode()))
     job = call("POST", f"compute/job/{resource}", body={
         "name": "hello", "executable": "/bin/bash", "arguments": ["run.sh"], "directory": where,
         "stdout_path": f"{where}/stdout.txt", "stderr_path": f"{where}/stderr.txt",
@@ -119,7 +122,7 @@ def main():
         time.sleep(3)
     for name in ("stdout.txt", "stderr.txt", "results.json"):
         print(f"--- {name}")
-        answer = call("GET", "filesystem/view/eaf-storage", params={"path": f"{where}/{name}"})
+        answer = call("GET", f"filesystem/view/{storage}", params={"path": f"{where}/{name}"})
         task = call("GET", f"task/{answer['task_id']}")
         print(task["result"]["output"]["content"].rstrip() if task["status"] == "completed" else "(none)")
     print("exit code:", status.get("exit_code"))

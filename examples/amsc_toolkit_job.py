@@ -51,8 +51,9 @@ def main():
     for item in found.by_type("compute"):
         step(f"compute {item.data['id']:14} {plain(item.data.get('current_status'))}")
     fs = svc.filesystem
+    storage = next(i.data["id"] for i in found.by_type("storage"))     # the service's storage resource
     job_dir = work / "job"
-    fs.mkdir("eaf-storage", str(job_dir))
+    fs.mkdir(storage, str(job_dir))
     job = Job(name="hello", type=JobType.COMPUTE, resource_id=resource, service_type=JobServiceType.BATCH,
               service_client=svc,
               job_spec=JobSpec(executable="/bin/bash",
@@ -71,13 +72,13 @@ def main():
 
     local = work / "upload-me.txt"
     local.write_text("uploaded through the toolkit\n")
-    fs.upload("eaf-storage", local_path=str(local), remote_path=str(job_dir / "in.txt"))
-    names = sorted(e["name"] for e in type(fs)._parse_ls_entries(fs.ls("eaf-storage", str(job_dir))))
+    fs.upload(storage, local_path=str(local), remote_path=str(job_dir / "in.txt"))
+    names = sorted(e["name"] for e in type(fs)._parse_ls_entries(fs.ls(storage, str(job_dir))))
     step(f"ls job: {names}")
-    step(f"checksum in.txt: {fs.checksum('eaf-storage', str(job_dir / 'in.txt'))}")
-    fs.cp("eaf-storage", str(job_dir / "in.txt"), str(job_dir / "copy.txt"))
-    fs.mv("eaf-storage", str(job_dir / "copy.txt"), str(job_dir / "moved.txt"))
-    fs.symlink("eaf-storage", str(job_dir / "link"), str(job_dir / "moved.txt"))
+    step(f"checksum in.txt: {fs.checksum(storage, str(job_dir / 'in.txt'))}")
+    fs.cp(storage, str(job_dir / "in.txt"), str(job_dir / "copy.txt"))
+    fs.mv(storage, str(job_dir / "copy.txt"), str(job_dir / "moved.txt"))
+    fs.symlink(storage, str(job_dir / "link"), str(job_dir / "moved.txt"))
     step(f"cp, mv, symlink: link -> {os.readlink(job_dir / 'link')}")
 
     import amsc_iri_v2 as v2
@@ -90,13 +91,13 @@ def main():
             if str(getattr(t.status, "value", t.status)) in ("completed", "failed", "canceled"):
                 return str(getattr(t.status, "value", t.status))
             time.sleep(0.5)
-    t = done(files.compress("eaf-storage", v2.PostCompressRequest(path=str(job_dir),
+    t = done(files.compress(storage, v2.PostCompressRequest(path=str(job_dir),
                                                                  target_path=str(work / "job.tar.gz"))))
     step(f"compress: {t}")
-    t = done(files.extract("eaf-storage", v2.PostExtractRequest(path=str(work / "job.tar.gz"),
+    t = done(files.extract(storage, v2.PostExtractRequest(path=str(work / "job.tar.gz"),
                                                                target_path=str(work / "unpacked"))))
     step(f"extract: {t}; unpacked: {sorted(p.name for p in (work / 'unpacked' / 'job').iterdir())}")
-    fs.rm("eaf-storage", str(work / "unpacked"))
+    fs.rm(storage, str(work / "unpacked"))
     step(f"rm of the unpacked directory: {'gone' if not (work / 'unpacked').exists() else 'STILL THERE'}")
     return 0 if plain(status.state) == "completed" else 1
 
