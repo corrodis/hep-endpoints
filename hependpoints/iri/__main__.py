@@ -1,6 +1,7 @@
 """Start the service: ``python -m hependpoints.iri`` or ``hepep-iri`` (settings from the environment or a preset).
 
-    hepep-iri                 the service for the user: jobs run as the user, the bearer token is the EAF hub token
+    hepep-iri                 the service for the user: jobs run as the user; the bearer token is the service's own
+                              (hependpoints.iri.auth), written at the first start
     hepep-iri --agent         agent mode: every job contained, the filesystem calls limited to the agent workspace,
                               its own token (see hependpoints.iri.agent and hependpoints.iri.eaf)
     hepep-iri prepare         make what agent mode needs: workspace, agent token, image, Spack cache
@@ -15,22 +16,14 @@ from .. import EndpointError, site
 from . import VERSIONS
 from .config import from_env
 
-BACKENDS = {"eaf": "hependpoints.iri.eaf", "local": "hependpoints.iri.local"}
-
-
 def build(cfg):
-    import importlib
-
+    from . import facility
     from .app import create_app
     from .jobs import JobStore
-    if cfg.backend not in BACKENDS:
-        raise site.SiteConfigError(f"HEPEP_IRI_BACKEND={cfg.backend!r}; known: {', '.join(BACKENDS)}")
-    backend = importlib.import_module(BACKENDS[cfg.backend]).build(cfg)
-    store = JobStore(list(backend.compute), cfg.jobs_dir, poll_s=cfg.poll_s, project=cfg.project,
-                     contain=backend.contain, workspace=cfg.agent_workspace if backend.contain else None)
-    if cfg.agent and backend.contain is None:
-        raise site.SiteConfigError(f"the backend {cfg.backend!r} has no agent mode")
-    return create_app(cfg, store, backend), store, backend
+    fac = facility.assemble(cfg, facility.load(cfg))
+    store = JobStore(list(fac.compute), cfg.jobs_dir, poll_s=cfg.poll_s, project=cfg.project,
+                     workspace=cfg.agent_workspace if cfg.agent else None)
+    return create_app(cfg, store, fac), store, fac
 
 
 def main(argv=None) -> int:
@@ -55,9 +48,7 @@ def main(argv=None) -> int:
     try:
         cfg = from_env(agent=a.agent)
         app, store, backend = build(cfg)
-        check = backend.notes.get("startup_check")
-        if check:
-            check()                                 # e.g. the token file exists and is private
+        backend.startup_check()                     # e.g. the hub token and the service's token file are there
     except (site.SiteConfigError, EndpointError) as e:
         print(f"hepep-iri: {e}", file=sys.stderr)
         return 2
@@ -66,8 +57,10 @@ def main(argv=None) -> int:
     store.start()
     urls = ", ".join(f"http://{cfg.host}:{cfg.port}/api/{v}" for v in VERSIONS)
     mode = "AGENT MODE (jobs contained), " if cfg.agent else ""
-    print(f"hepep-iri: {mode}IRI at {urls} for {cfg.user}; backend {cfg.backend}; files "
-          f"under {', '.join(map(str, backend.storage.roots))}; job table in {cfg.jobs_dir}", flush=True)
+    token = cfg.agent_token_file if cfg.agent else cfg.token_file
+    print(f"hepep-iri: {mode}IRI at {urls} for {cfg.user}; resources {', '.join(r.id for r in backend.compute)}; "
+          f"files under {', '.join(map(str, backend.storage.roots))}; bearer token in {token}; job table in "
+          f"{cfg.jobs_dir}", flush=True)
     try:
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info", access_log=cfg.access_log)
     finally:

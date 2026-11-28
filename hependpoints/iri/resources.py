@@ -1,5 +1,10 @@
-"""The IRI resources a backend offers: compute resources (each an endpoint plus what its jobs may ask for) and one
-storage resource (the directories the filesystem calls serve)."""
+"""What the service is made of: compute resources (each an endpoint, with what its jobs get and how to tell whether
+it is up), the storage the filesystem calls serve, and the check of the bearer token.
+
+A backend (hependpoints.iri.eaf, hependpoints.iri.local) contributes compute resources; several backends make one
+facility (hependpoints.iri.facility). Storage belongs to the service, not to a backend: it is a filesystem, and
+which compute resources mount it is a property of the site.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -18,6 +23,8 @@ class ComputeResource:
     gpu_type: str = ""                    # and of this type ("" = the endpoint's choice)
     shared_fs: bool = True                # the job sees the service's files at the same paths
     group: str = ""
+    alive: Optional[Callable[[], bool]] = None      # is it up (for status/resources); None: not known
+    contain: Optional[Containment] = None           # agent mode: how its jobs are contained
 
 
 @dataclass(frozen=True)
@@ -30,13 +37,21 @@ class StorageResource:
 
 @dataclass
 class Backend:
-    """What a backend hands to the service."""
+    """What one backend hands to the service."""
+    compute: Tuple[ComputeResource, ...]
+    roots: Tuple[Path, ...] = ()                    # where its jobs keep files, if the service names no roots
+    startup_check: Optional[Callable[[], None]] = None      # raises EndpointError when it cannot work (e.g. no token)
+    notes: dict = field(default_factory=dict)
+
+
+@dataclass
+class Facility:
+    """The whole service: every backend's compute resources, the storage, and who may use them."""
     compute: Tuple[ComputeResource, ...]
     storage: StorageResource
-    check_token: Callable[[str], bool]    # True when the bearer token is the user's; may raise Unavailable
-    alive: Optional[Callable[[], bool]] = None     # is the site up (for status/resources)
-    notes: dict = field(default_factory=dict)
-    contain: Optional[Containment] = None           # agent mode: how every job is contained
+    check_token: Callable[[str], bool]              # True when the bearer token is accepted; may raise Unavailable
+    token_hint: str = ""
+    startup_check: Optional[Callable[[], None]] = None
 
 
 class Unavailable(Exception):

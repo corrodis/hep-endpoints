@@ -19,6 +19,7 @@ from hependpoints.eaf import EAFEndpoint                        # noqa: E402
 from hependpoints.iri.app import create_app                     # noqa: E402
 from hependpoints.iri.config import Settings                    # noqa: E402
 from hependpoints.iri.eaf import build                          # noqa: E402
+from hependpoints.iri.facility import assemble                  # noqa: E402
 from hependpoints.iri.jobs import FINAL, JobStore               # noqa: E402
 from test_eaf import setsid_on_path                             # noqa: E402,F401  (fixture)
 from test_iri import TOKEN as HUB_TOKEN, FakeHub                # noqa: E402
@@ -81,9 +82,9 @@ class AgentService:
                                     state_dir=tmp_path / "state" / "eaf", hub_client=self.hub, start_timeout_s=2,
                                     poll_s=0.01, linger_s=0, idle_stop="inline", launch_wait_s=3600,
                                     launch_retry_s=0)
-        self.backend = build(self.cfg, endpoint=self.endpoint)
+        self.backend = assemble(self.cfg, [build(self.cfg, endpoint=self.endpoint)])
         self.store = JobStore(list(self.backend.compute), self.cfg.jobs_dir, poll_s=0.01, project="proj",
-                              contain=self.backend.contain, workspace=self.ws)
+                              workspace=self.ws)
         self.http = TestClient(create_app(self.cfg, self.store, self.backend))
         self.auth = {"Authorization": f"Bearer {AGENT_TOKEN}"}
 
@@ -192,12 +193,12 @@ def test_paths_outside_the_workspace_and_other_images_are_refused(agent):
 
 
 def test_the_filesystem_calls_serve_the_workspace_only(agent):
-    r = agent.get("filesystem/view/eaf-storage", params={"path": str(agent.other / "secret.txt")})
+    r = agent.get("filesystem/view/storage", params={"path": str(agent.other / "secret.txt")})
     assert r.status_code == 403
     (agent.ws / "a.txt").write_text("ok")
-    tid = agent.get("filesystem/view/eaf-storage", params={"path": str(agent.ws / "a.txt")}).json()["task_id"]
+    tid = agent.get("filesystem/view/storage", params={"path": str(agent.ws / "a.txt")}).json()["task_id"]
     assert agent.get(f"task/{tid}").json()["result"]["output"]["content"] == "ok"
-    r = agent.http.request("DELETE", "/api/v1/filesystem/rm/eaf-storage", headers=agent.auth,
+    r = agent.http.request("DELETE", "/api/v1/filesystem/rm/storage", headers=agent.auth,
                            params={"path": str(agent.ws)})
     assert r.status_code == 403                                                # never the workspace itself
     assert "Agent mode" in agent.http.get("/api/v1/facility").json()["description"]

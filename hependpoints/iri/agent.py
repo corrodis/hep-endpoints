@@ -14,19 +14,16 @@ Each step is skipped when its result exists; ``--force`` redoes the image and th
 """
 from __future__ import annotations
 
-import hmac
 import os
 import secrets
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Callable, Optional
 
-from .. import EndpointError, site
+from .. import site
 from ..apptainer import DEFAULT_APPTAINER, Containment
 from .config import Settings
-from .resources import Unavailable
 
 
 def say(text: str) -> None:
@@ -109,43 +106,3 @@ def containment(cfg: Settings, mount_proc: bool) -> Containment:
         env.append(("SPACK_USER_CACHE_PATH", cache))
     return Containment(image=image, apptainer=site.setting("HEPEP_CONTAIN_APPTAINER", DEFAULT_APPTAINER),
                        rw=(str(cfg.agent_workspace),), ro=tuple(ro), env=tuple(env), mount_proc=mount_proc)
-
-
-def agent_token_check(token_file: Path) -> Callable[[str], bool]:
-    def check(token: str) -> bool:
-        try:
-            if os.stat(token_file).st_mode & 0o077:
-                raise Unavailable(f"{token_file} is readable by others; chmod 600 it")
-            real = token_file.read_text().strip()
-        except OSError as e:
-            raise Unavailable(f"the agent token file {token_file}: {e.strerror}") from None
-        return bool(real) and hmac.compare_digest(token.encode(), real.encode())
-    return check
-
-
-def ready_check(cfg: Settings, contain: Containment, before: Optional[Callable[[], None]] = None) -> Callable[[], None]:
-    """What the service checks at start in agent mode: what `before` checks (e.g. the hub token), then the workspace,
-    the image and the agent token file exist and the token file is private."""
-    def check() -> None:
-        if before is not None:
-            before()
-        for what, path in (("the workspace", cfg.agent_workspace), ("the image", Path(contain.image)),
-                           ("the agent token file", cfg.agent_token_file)):
-            if not path.exists():
-                raise EndpointError(f"agent mode: {what} {path} does not exist; run: hepep-iri prepare")
-        try:
-            agent_token_check(cfg.agent_token_file)("")
-        except Unavailable as e:
-            raise EndpointError(str(e)) from None
-    return check
-
-
-def token_file_check(token_file: Path, create: bool = False) -> Callable[[str], bool]:
-    """The bearer token check of a service whose token is a file of its own (the agent token, or the local
-    backend's): with `create`, a random token is written there first if there is none."""
-    if create and not token_file.exists():
-        token_file.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(secrets.token_urlsafe(32) + "\n")
-    return agent_token_check(token_file)

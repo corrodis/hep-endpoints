@@ -18,7 +18,8 @@ storage roots and the check of the bearer token. The IRI code itself uses only t
 
 Settings (environment, or a preset, see hependpoints.site):
 
-  HEPEP_IRI_BACKEND        the backend (default eaf)
+  HEPEP_IRI_BACKEND        the backend: eaf (default), local, or several as one facility: eaf,local
+  HEPEP_IRI_TOKEN_FILE     the service's bearer token (default <state root>/iri/token; see hependpoints.iri.auth)
   HEPEP_IRI_HOST, _PORT    where to listen (default 127.0.0.1, 8460)
   HEPEP_IRI_ROOTS          directories the filesystem calls may touch, ':'-separated (default: the backend's)
   HEPEP_IRI_PROJECT        the one project account/projects reports (default "default")

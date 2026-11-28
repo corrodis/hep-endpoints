@@ -4,7 +4,8 @@ facility, then try the file calls. Needs the toolkit (not a dependency of hep-en
 
     uv pip install amsc-iri amsc-iri-v2 "amscrot-py @ git+https://github.com/doe-iri/iri-facility-api-toolkit"
 
-    IRI_TOKEN   the bearer token: the EAF hub token (read from the environment, never printed)
+    IRI_TOKEN   the bearer token: the content of the service's token file, which it names at start (read from the
+                environment, never printed)
     IRI_BASE    the service without the version (default http://127.0.0.1:8460); the toolkit finds the version
 
     python3 amsc_toolkit_job.py <a new directory under the service's storage roots> [resource]

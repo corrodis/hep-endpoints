@@ -11,7 +11,7 @@ from .. import site
 
 @dataclass(frozen=True)
 class Settings:
-    backend: str = "eaf"
+    backend: str = "eaf"                    # one backend, or several separated by commas
     host: str = "127.0.0.1"
     port: int = 8460
     roots: Tuple[Path, ...] = ()            # empty: the backend's default
@@ -23,10 +23,19 @@ class Settings:
     access_log: bool = False                # one log line per HTTP request (a polling client makes many)
     state_dir: Optional[Path] = None        # default: <state root>/iri (agent mode: <state root>/iri-agent)
     # Agent mode (hepep-iri --agent): every job runs contained, the filesystem calls serve the workspace only, and
-    # the bearer token is the one in agent_token_file, not the EAF hub token.
+    # the bearer token is the one in agent_token_file, not the service's normal one.
     agent: bool = False
     agent_workspace: Optional[Path] = None
     agent_token_file: Optional[Path] = None
+    token: Optional[Path] = None            # normal mode: the service's own token (default <state>/token)
+
+    @property
+    def backends(self) -> Tuple[str, ...]:
+        return tuple(b.strip() for b in self.backend.split(",") if b.strip())
+
+    @property
+    def token_file(self) -> Path:
+        return self.token or self.state / "token"
 
     @property
     def state(self) -> Path:
@@ -71,4 +80,5 @@ def from_env(agent: bool = False) -> Settings:
         poll_s=site.number("HEPEP_IRI_POLL_S", 10.0),
         access_log=(site.setting("HEPEP_IRI_ACCESS_LOG") or "").lower() in ("1", "true", "yes"),
         agent=agent, agent_workspace=workspace, agent_token_file=token_file,
+        token=_path("HEPEP_IRI_TOKEN_FILE", None),
     )

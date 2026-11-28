@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from .. import EndpointError, JobStatus, Resources
-from ..apptainer import Containment
 from .resources import ComputeResource
 
 FINAL = ("completed", "failed", "canceled")
@@ -162,13 +161,12 @@ def plan(resource: ComputeResource, spec: dict, workspace: Optional[Path] = None
 
 class JobStore:
     def __init__(self, resources: List[ComputeResource], jobs_dir: Path, poll_s: float = 10.0,
-                 clock: Callable[[], float] = time.time, project: str = "", contain: Optional[Containment] = None,
-                 workspace: Optional[Path] = None):
+                 clock: Callable[[], float] = time.time, project: str = "", workspace: Optional[Path] = None):
         self.resources: Dict[str, ComputeResource] = {r.id: r for r in resources}
         self.project = project
-        self.contain, self.workspace = contain, workspace     # agent mode: every job contained, in the workspace
-        if (contain is None) != (workspace is None):
-            raise ValueError("agent mode needs both a containment and a workspace")
+        self.workspace = workspace                  # agent mode: every job contained, in the workspace
+        if workspace is not None and any(r.contain is None for r in resources):
+            raise ValueError("agent mode needs a containment for every compute resource")
         self.poll_s, self.clock = poll_s, clock
         self.dir = Path(jobs_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -208,7 +206,8 @@ class JobStore:
         resource = self.resources.get(resource_id)
         if resource is None:
             raise SpecError(f"{resource_id!r} is not a compute resource here; choose from {', '.join(self.resources)}")
-        script, resources = plan(resource, spec, self.workspace, self.contain.image if self.contain else None)
+        contained = self.workspace is not None
+        script, resources = plan(resource, spec, self.workspace, resource.contain.image if contained else None)
         admit = getattr(resource.endpoint, "admit_resources", None)
         if admit is not None:
             try:
@@ -286,7 +285,8 @@ class JobStore:
             return self._set(job, "canceled", "canceled before it was launched")
         if not job.handed:
             self._set(job, "queued", "handed to the endpoint")
-            extra = {"contain": self.contain} if self.contain is not None else {}
+            contain = self.resources[job.resource_id].contain if self.workspace is not None else None
+            extra = {"contain": contain} if contain is not None else {}
             rec = ep.submit(job.id, job.script, Resources(**job.resources), **extra)
             with self._lock:
                 job.handed = True

@@ -16,6 +16,7 @@ from hependpoints.iri import PREFIX                              # noqa: E402
 from hependpoints.iri.app import create_app                     # noqa: E402
 from hependpoints.iri.config import Settings                    # noqa: E402
 from hependpoints.iri.eaf import build                          # noqa: E402
+from hependpoints.iri.facility import assemble                  # noqa: E402
 from hependpoints.iri.jobs import FINAL, JobStore               # noqa: E402
 from test_eaf import setsid_on_path                             # noqa: E402,F401  (fixture)
 
@@ -65,13 +66,17 @@ class Service:
         self.work = tmp_path / "shared" / "work"
         self.work.mkdir(parents=True)
         self.state = tmp_path / "state"
-        self.cfg = Settings(roots=(self.work,), state_dir=self.state, user="u", project="proj", poll_s=0.01)
+        self.token_file = tmp_path / "service-token"            # the service's own token, not the hub's
+        self.token_file.write_text(TOKEN + "\n")
+        self.token_file.chmod(0o600)
+        self.cfg = Settings(roots=(self.work,), state_dir=self.state, user="u", project="proj", poll_s=0.01,
+                            token=self.token_file)
         self.hub = FakeHub()
         self.endpoint = EAFEndpoint(workdir=str(self.work / "jobs"), shared_prefix=str(tmp_path / "shared"),
                                     state_dir=self.state / "eaf", hub_client=self.hub, start_timeout_s=2,
                                     poll_s=0.01, linger_s=0, idle_stop="inline", launch_wait_s=3600,
                                     launch_retry_s=0)
-        self.backend = build(self.cfg, endpoint=self.endpoint)
+        self.backend = assemble(self.cfg, [build(self.cfg, endpoint=self.endpoint)])
         self.new_app()
 
     def new_app(self):
@@ -114,8 +119,8 @@ def svc(tmp_path):
 
 def script(svc, name, text):
     d = svc.work / "run1"
-    assert svc.output(svc.post("filesystem/mkdir/eaf-storage", json={"path": str(d), "parent": True}))["type"] == "directory"
-    r = svc.post("filesystem/upload/eaf-storage", params={"path": str(d / name)},
+    assert svc.output(svc.post("filesystem/mkdir/storage", json={"path": str(d), "parent": True}))["type"] == "directory"
+    r = svc.post("filesystem/upload/storage", params={"path": str(d / name)},
                  files={"file": (name, text.encode(), "application/octet-stream")})
     assert svc.output(r) == str(d / name)
     return d
@@ -132,13 +137,15 @@ def test_open_calls_need_no_token_and_the_rest_do(svc):
     assert r.status_code == 200
     assert {x["id"]: x["resource_type"] for x in r.json()} == {
         "eaf-cpu": "compute", "eaf-gpu": "compute", "eaf-gpu-10gb": "compute", "eaf-gpu-20gb": "compute",
-        "eaf-gpu-40gb": "compute", "eaf-storage": "storage"}
+        "eaf-gpu-40gb": "compute", "storage": "storage"}
     assert svc.http.get(svc.url("facility")).status_code == 200
     for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": f"token {TOKEN}"}):
         r = svc.http.get(svc.url("account/projects"), headers=headers)
         assert r.status_code == 401 and r.json()["status"] == 401
     assert svc.get("account/projects").json()[0]["id"] == "proj"
-    svc.hub.token = ""                                                       # the token file is missing
+    r = svc.http.get(svc.url("account/projects"), headers={"Authorization": "Bearer hub-token"})
+    assert r.status_code == 401                                              # the hub token is not a client's token
+    svc.token_file.unlink()                                                  # the service's token file is missing
     r = svc.get("account/projects")
     assert r.status_code == 503 and "token file" in r.json()["detail"]
 
@@ -155,11 +162,11 @@ def test_a_job_from_upload_to_result(svc):
     assert (status["state"], status["exit_code"]) == ("completed", 0)
     assert svc.hub.starts == [{"profile": svc.endpoint.cpu_profile, "imagecpu": svc.endpoint.cpu_image}]
 
-    view = svc.output(svc.get("filesystem/view/eaf-storage", params={"path": str(d / "results.json")}))
+    view = svc.output(svc.get("filesystem/view/storage", params={"path": str(d / "results.json")}))
     assert json.loads(view["content"]) == {"x": 42}
-    names = [e["name"] for e in svc.output(svc.get("filesystem/ls/eaf-storage", params={"path": str(d)}))]
+    names = [e["name"] for e in svc.output(svc.get("filesystem/ls/storage", params={"path": str(d)}))]
     assert names == ["err.txt", "out.txt", "results.json", "run.sh"]
-    assert svc.output(svc.get("filesystem/tail/eaf-storage", params={"path": str(d / "out.txt"), "lines": 1}))["content"] == "done\n"
+    assert svc.output(svc.get("filesystem/tail/storage", params={"path": str(d / "out.txt"), "lines": 1}))["content"] == "done\n"
     # finished jobs leave the default listing, and the server the service started is stopped again
     assert svc.post("compute/status/eaf-cpu", json={}).json() == []
     assert len(svc.post("compute/status/eaf-cpu", params={"historical": "true"}, json={}).json()) == 1
@@ -237,7 +244,7 @@ def test_what_cannot_be_served_is_refused_with_a_reason(svc):
                       ({"arguments": ["x"]}, "executable")):
         r = svc.post("compute/job/eaf-cpu", json=bad)
         assert r.status_code == 400 and word in r.json()["detail"], r.text
-    assert svc.post("compute/job/eaf-storage", json=spec(d)).status_code == 404
+    assert svc.post("compute/job/storage", json=spec(d)).status_code == 404
     assert svc.get("compute/status/eaf-cpu/nope").status_code == 404
 
 
@@ -246,21 +253,21 @@ def test_files_stay_inside_the_roots(svc, tmp_path):
     outside.write_text("no")
     (svc.work / "link").symlink_to(outside)
     for path in (str(outside), str(svc.work / "link"), str(svc.work / ".." / "secret.txt"), "relative", ""):
-        assert svc.get("filesystem/view/eaf-storage", params={"path": path}).status_code == 403, path
-    r = svc.post("filesystem/upload/eaf-storage", params={"path": str(tmp_path / "new.txt")},
+        assert svc.get("filesystem/view/storage", params={"path": path}).status_code == 403, path
+    r = svc.post("filesystem/upload/storage", params={"path": str(tmp_path / "new.txt")},
                  files={"file": ("f", b"x", "application/octet-stream")})
     assert r.status_code == 403 and not (tmp_path / "new.txt").exists()
     assert svc.get("filesystem/ls/eaf-cpu", params={"path": str(svc.work)}).status_code == 404
 
 
 def test_a_missing_file_is_a_failed_task_and_missing_calls_say_so(svc):
-    r = svc.get("filesystem/view/eaf-storage", params={"path": str(svc.work / "nothing.json")})
+    r = svc.get("filesystem/view/storage", params={"path": str(svc.work / "nothing.json")})
     task = svc.get(f"task/{r.json()['task_id']}").json()
     assert task["status"] == "failed" and "No such file" in task["result"]["error"]
-    assert svc.http.put(svc.url("filesystem/chown/eaf-storage"), headers=AUTH, json={"path": "/x"}).status_code == 501
-    assert svc.get("filesystem/mkdir/eaf-storage", params={"path": "/"}).status_code == 405
+    assert svc.http.put(svc.url("filesystem/chown/storage"), headers=AUTH, json={"path": "/x"}).status_code == 501
+    assert svc.get("filesystem/mkdir/storage", params={"path": "/"}).status_code == 405
     # how some clients ask whether upload exists: an empty path must not answer 501
-    r = svc.post("filesystem/upload/eaf-storage", params={"path": ""}, files={"file": ("probe", b"", "application/octet-stream")})
+    r = svc.post("filesystem/upload/storage", params={"path": ""}, files={"file": ("probe", b"", "application/octet-stream")})
     assert r.status_code == 400
 
 
@@ -324,7 +331,7 @@ def test_errors_are_problem_documents_and_missing_calls_answer_501(svc):
     r = svc.http.put(svc.url("compute/job/eaf-cpu/abc"), headers=AUTH, json={})
     assert r.status_code == 501 and r.json()["title"] == "Not Implemented"
     for r, code in ((svc.get("no/such/call"), 404), (svc.http.patch(svc.url("facility")), 405),
-                    (svc.get("filesystem/head/eaf-storage", params={"path": "/x", "lines": "many"}), 422)):
+                    (svc.get("filesystem/head/storage", params={"path": "/x", "lines": "many"}), 422)):
         assert r.status_code == code and r.headers["content-type"] == "application/problem+json", r.text
         assert r.json()["status"] == code
     assert svc.get("account/projects/proj/project_allocations/a1").status_code == 404
@@ -333,19 +340,19 @@ def test_errors_are_problem_documents_and_missing_calls_answer_501(svc):
 def test_head_and_tail_by_lines_or_bytes(svc):
     f = svc.work / "f.txt"
     f.write_text("".join(f"line {i}\n" for i in range(30)))
-    head = lambda **p: svc.output(svc.get("filesystem/head/eaf-storage", params={"path": str(f), **p}))
-    tail = lambda **p: svc.output(svc.get("filesystem/tail/eaf-storage", params={"path": str(f), **p}))
+    head = lambda **p: svc.output(svc.get("filesystem/head/storage", params={"path": str(f), **p}))
+    tail = lambda **p: svc.output(svc.get("filesystem/tail/storage", params={"path": str(f), **p}))
     assert head()["content"].count("\n") == 10                                # default: 10 lines
     assert tail(lines=2)["content"] == "line 28\nline 29\n"
     assert head(bytes=6) == {"content": "line 0", "content_type": "bytes", "start_position": 0, "end_position": 6}
     size = f.stat().st_size
     assert tail(bytes=8) == {"content": "line 29\n", "content_type": "bytes", "start_position": size - 8,
                              "end_position": size}
-    assert svc.get("filesystem/head/eaf-storage", params={"path": str(f), "lines": 1, "bytes": 1}).status_code == 400
+    assert svc.get("filesystem/head/storage", params={"path": str(f), "lines": 1, "bytes": 1}).status_code == 400
 
 
 def test_a_task_can_be_deleted(svc):
-    tid = svc.get("filesystem/ls/eaf-storage", params={"path": str(svc.work)}).json()["task_id"]
+    tid = svc.get("filesystem/ls/storage", params={"path": str(svc.work)}).json()["task_id"]
     assert svc.http.delete(svc.url(f"task/{tid}"), headers=AUTH).status_code == 200
     assert svc.get(f"task/{tid}").status_code == 404
     assert svc.http.delete(svc.url(f"task/{tid}"), headers=AUTH).status_code == 404
@@ -405,9 +412,9 @@ def test_files_download_checksum_and_type(svc):
     f.write_text("hello\n")
     b = svc.work / "b.bin"
     b.write_bytes(bytes(range(256)))
-    out = lambda call, path: svc.output(svc.get(f"filesystem/{call}/eaf-storage", params={"path": str(path)}))
+    out = lambda call, path: svc.output(svc.get(f"filesystem/{call}/storage", params={"path": str(path)}))
     assert out("download", f) == "hello\n"
-    r = svc.get("filesystem/download/eaf-storage", params={"path": str(b)})           # binary: fails, as at NERSC
+    r = svc.get("filesystem/download/storage", params={"path": str(b)})           # binary: fails, as at NERSC
     task = svc.get(f"task/{r.json()['task_id']}").json()
     assert task["status"] == "failed" and "not UTF-8 text" in task["result"]["error"]
     import hashlib
@@ -415,9 +422,9 @@ def test_files_download_checksum_and_type(svc):
     assert "text" in out("file", f).lower() and "directory" in out("file", svc.work).lower()
     lines = svc.work / "l.txt"
     lines.write_text("".join(f"{i}\n" for i in range(5)))
-    assert svc.output(svc.get("filesystem/head/eaf-storage",
+    assert svc.output(svc.get("filesystem/head/storage",
                               params={"path": str(lines), "lines": 2, "skipTrailing": True}))["content"] == "0\n1\n2\n"
-    assert svc.output(svc.get("filesystem/tail/eaf-storage",
+    assert svc.output(svc.get("filesystem/tail/storage",
                               params={"path": str(lines), "lines": 2, "skipHeading": True}))["content"] == "2\n3\n4\n"
 
 
@@ -426,7 +433,7 @@ def test_cp_mv_symlink_compress_extract(svc):
     (w / "d" / "sub").mkdir(parents=True)
     (w / "d" / "sub" / "x.txt").write_text("x")
     (w / "d" / "y.log").write_text("y")
-    post = lambda call, **body: svc.output(svc.post(f"filesystem/{call}/eaf-storage", json=body))
+    post = lambda call, **body: svc.output(svc.post(f"filesystem/{call}/storage", json=body))
     assert post("cp", path=str(w / "d"), target_path=str(w / "d2"))["type"] == "directory"
     assert (w / "d2" / "sub" / "x.txt").read_text() == "x"
     (w / "into").mkdir()
@@ -437,11 +444,11 @@ def test_cp_mv_symlink_compress_extract(svc):
     post("compress", path=str(w / "d"), target_path=str(w / "d.tgz"), match_pattern=r"\.txt$")
     post("extract", path=str(w / "d.tgz"), target_path=str(w / "out"))
     assert (w / "out" / "d" / "sub" / "x.txt").read_text() == "x" and not (w / "out" / "d" / "y.log").exists()
-    r = svc.post("filesystem/compress/eaf-storage", json={"path": str(w / "d"), "target_path": str(w / "e"),
+    r = svc.post("filesystem/compress/storage", json={"path": str(w / "d"), "target_path": str(w / "e"),
                                                           "compression": "zip"})
     assert r.status_code == 400
-    assert svc.post("filesystem/chmod/eaf-storage", json={"path": str(w), "mode": "700"}).status_code == 501
-    assert svc.http.put(svc.url("filesystem/chmod/eaf-storage"), headers=AUTH, json={}).status_code == 501
+    assert svc.post("filesystem/chmod/storage", json={"path": str(w), "mode": "700"}).status_code == 501
+    assert svc.http.put(svc.url("filesystem/chmod/storage"), headers=AUTH, json={}).status_code == 501
 
 
 def test_nothing_leaves_the_roots(svc, tmp_path):
@@ -451,7 +458,7 @@ def test_nothing_leaves_the_roots(svc, tmp_path):
     (outside / "keep.txt").write_text("keep")
     (w / "out_link").symlink_to(outside)
     (w / "f.txt").write_text("f")
-    post = lambda call, **body: svc.post(f"filesystem/{call}/eaf-storage", json=body)
+    post = lambda call, **body: svc.post(f"filesystem/{call}/storage", json=body)
     assert post("cp", path=str(outside / "keep.txt"), target_path=str(w / "k")).status_code == 403
     assert post("cp", path=str(w / "f.txt"), target_path=str(outside / "f")).status_code == 403
     assert post("cp", path=str(w), target_path=str(w / "copy"), dereference=True).status_code == 403   # via the link
@@ -481,7 +488,7 @@ def test_rm_is_careful(svc, tmp_path, caplog):
     (w / "dir" / "inner").mkdir(parents=True)
     (w / "dir" / "inner" / "f").write_text("f")
     (w / "dir" / "inner" / "out").symlink_to(outside)           # a link inside a removed tree
-    rm = lambda path: svc.http.delete(svc.url("filesystem/rm/eaf-storage"), headers=AUTH, params={"path": str(path)})
+    rm = lambda path: svc.http.delete(svc.url("filesystem/rm/storage"), headers=AUTH, params={"path": str(path)})
     for path in (w, str(w) + "/", str(w / "dir") + "/..", outside / "keep.txt", w / "link" / "keep.txt", "relative", ""):
         assert rm(path).status_code == 403, path                 # a root, outside, through a link, not absolute
     import logging
@@ -510,20 +517,20 @@ def test_v2_a_job_the_way_a_v2_client_runs_it(svc):
     upload, submit, status, POST download."""
     assert v2(svc, "GET", "account/whoami").json() == {"username": "u"}
     [fs] = v2(svc, "POST", "filesystem/resources", json={}).json()
-    assert fs["id"] == "eaf-storage" and fs["_links"]["self"]["href"].endswith("/api/v2/status/resources/eaf-storage")
+    assert fs["id"] == "storage" and fs["_links"]["self"]["href"].endswith("/api/v2/status/resources/storage")
     d = svc.work / "v2run"
-    v2_output(svc, v2(svc, "POST", "filesystem/mkdir/eaf-storage", json={"path": str(d)}))
-    r = v2(svc, "POST", "filesystem/upload/eaf-storage", params={"path": str(d / "run.sh")},
+    v2_output(svc, v2(svc, "POST", "filesystem/mkdir/storage", json={"path": str(d)}))
+    r = v2(svc, "POST", "filesystem/upload/storage", params={"path": str(d / "run.sh")},
            files={"file": ("run.sh", b"echo v2 > result.txt\n", "application/octet-stream")})
     v2_output(svc, r)
-    assert [e["name"] for e in v2_output(svc, v2(svc, "POST", "filesystem/ls/eaf-storage", json={"path": str(d)}))] \
+    assert [e["name"] for e in v2_output(svc, v2(svc, "POST", "filesystem/ls/storage", json={"path": str(d)}))] \
         == ["run.sh"]
     job = v2(svc, "POST", "compute/job/eaf-cpu", json=spec(d)).json()
     status = svc.run(job["id"])                                              # the job table is shared by v1 and v2
     assert status["state"] == "completed"
     assert v2(svc, "GET", f"compute/status/eaf-cpu/{job['id']}", params={"include_spec": "false"}).json()[
         "status"]["state"] == "completed"
-    assert v2_output(svc, v2(svc, "POST", "filesystem/download/eaf-storage",
+    assert v2_output(svc, v2(svc, "POST", "filesystem/download/storage",
                              json={"path": str(d / "result.txt")})) == "v2\n"
 
 
@@ -531,7 +538,7 @@ def test_v2_reads_take_a_body_and_the_v1_forms_say_so(svc):
     f = svc.work / "f.txt"
     f.write_text("".join(f"{i}\n" for i in range(5)))
     body = {"path": str(f)}
-    out = lambda call, **extra: v2_output(svc, v2(svc, "POST", f"filesystem/{call}/eaf-storage", json={**body, **extra}))
+    out = lambda call, **extra: v2_output(svc, v2(svc, "POST", f"filesystem/{call}/storage", json={**body, **extra}))
     assert out("head", lines=2)["content"] == "0\n1\n"
     assert out("tail", bytes=2)["content"] == "4\n"
     assert out("tail", lines=2, skipHeading=True)["content"] == "2\n3\n4\n"
@@ -539,9 +546,9 @@ def test_v2_reads_take_a_body_and_the_v1_forms_say_so(svc):
     assert out("stat")["size"] == f.stat().st_size and len(out("checksum")["checksum"]) == 64
     assert "text" in out("file").lower()
     assert out("rm").endswith("removed") and not f.exists()
-    r = v2(svc, "GET", "filesystem/ls/eaf-storage", params={"path": str(svc.work)})
+    r = v2(svc, "GET", "filesystem/ls/storage", params={"path": str(svc.work)})
     assert r.status_code == 405 and r.headers["content-type"] == "application/problem+json"
-    assert v2(svc, "POST", "filesystem/chmod/eaf-storage", json={"path": str(svc.work), "mode": "700"}).status_code == 501
+    assert v2(svc, "POST", "filesystem/chmod/storage", json={"path": str(svc.work), "mode": "700"}).status_code == 501
     assert svc.get("account/whoami").status_code == 404                     # v2 only
     assert svc.http.post(svc.url("filesystem/resources")).status_code == 405  # v1 lists them with GET
 
@@ -551,23 +558,23 @@ def test_v2_status_objects_link_to_themselves_and_storage_is_described(svc):
     for obj in (get("facility"), get("facility/sites/local"), *get("status/resources")):
         assert obj["_links"]["self"]["href"] == obj["self_uri"] and "/api/v2/" in obj["self_uri"]
     assert "_links" not in svc.http.get(svc.url("facility")).json()          # v1 objects stay as they were
-    [loc] = v2(svc, "GET", "storage/locations/eaf-storage").json()
+    [loc] = v2(svc, "GET", "storage/locations/storage").json()
     assert loc["path"] == str(svc.work.resolve()) and loc["access"]["write"] and loc["logical_name"] == "project"
-    assert v2(svc, "GET", "storage/locations/eaf-storage", params={"logicalpath": "scratch"}).json() == []
-    assert v2(svc, "GET", "storage/access-endpoints/eaf-storage").json() == []
+    assert v2(svc, "GET", "storage/locations/storage", params={"logicalpath": "scratch"}).json() == []
+    assert v2(svc, "GET", "storage/access-endpoints/storage").json() == []
     assert v2(svc, "GET", "storage/locations/eaf-cpu").status_code == 404
     assert svc.http.get("/api/v2/openapi.json").json()["info"]["title"].endswith("(IRI v2)")
 
 
 def test_v2_names_types_and_compression_with_urns(svc):
     kinds = {r["id"]: r["resource_type"] for r in svc.http.get("/api/v2/status/resources").json()}
-    assert kinds["eaf-cpu"] == "urn:doe-iri:resource:compute" and kinds["eaf-storage"] == "urn:doe-iri:resource:storage"
+    assert kinds["eaf-cpu"] == "urn:doe-iri:resource:compute" and kinds["storage"] == "urn:doe-iri:resource:storage"
     only = svc.http.get("/api/v2/status/resources", params={"resource_type": "urn:doe-iri:resource:storage"}).json()
-    assert [r["id"] for r in only] == ["eaf-storage"]
+    assert [r["id"] for r in only] == ["storage"]
     assert [r["id"] for r in v2(svc, "GET", "compute/resources").json()][0] == "eaf-cpu"
     (svc.work / "d").mkdir()
     (svc.work / "d" / "x").write_text("x")
-    v2_output(svc, v2(svc, "POST", "filesystem/compress/eaf-storage", json={
+    v2_output(svc, v2(svc, "POST", "filesystem/compress/storage", json={
         "path": str(svc.work / "d"), "target_path": str(svc.work / "d.tar.xz"), "compression": "urn:doe-iri:compression:xz"}))
     import tarfile
     with tarfile.open(svc.work / "d.tar.xz") as tar:

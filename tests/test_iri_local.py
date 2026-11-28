@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient                       # noqa: E402
 
 from hependpoints.iri.app import create_app                     # noqa: E402
 from hependpoints.iri.config import Settings                    # noqa: E402
+from hependpoints.iri.facility import assemble                  # noqa: E402
 from hependpoints.iri.jobs import FINAL, JobStore               # noqa: E402
 from hependpoints.iri.local import build                        # noqa: E402
 from hependpoints.local import LocalEndpoint                    # noqa: E402
@@ -45,8 +46,8 @@ class LocalService:
         self.cfg = Settings(backend="local", roots=(self.ws,), state_dir=tmp_path / "state", user="u", poll_s=0.01, **kw)
         self.ep = LocalEndpoint(workdir=str(tmp_path / "jobs"), state_dir=tmp_path / "state" / "local", cores=2,
                                 mem_gb=4, max_jobs=2)
-        self.backend = build(self.cfg, endpoint=self.ep)
-        self.store = JobStore(list(self.backend.compute), self.cfg.jobs_dir, poll_s=0.01, contain=self.backend.contain,
+        self.backend = assemble(self.cfg, [build(self.cfg, endpoint=self.ep)])
+        self.store = JobStore(list(self.backend.compute), self.cfg.jobs_dir, poll_s=0.01,
                               workspace=self.ws if agent else None)
         self.http = TestClient(create_app(self.cfg, self.store, self.backend))
         self.token = "agent-secret" if agent else (tmp_path / "state" / "token").read_text().strip()

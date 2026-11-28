@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run one small job through the IRI service (hepep-iri) and print what it wrote.
 
-    IRI_TOKEN   the bearer token: the EAF hub token (read from the environment, never printed)
+    IRI_TOKEN   the bearer token: the content of the service's token file, which it names at start (read from the
+                environment, never printed)
     IRI_URL     the service (default http://127.0.0.1:8460/api/v1)
 
     python3 iri_hello_job.py <directory under the service's storage roots> [resource] [--sleep S] [--cancel-after N]

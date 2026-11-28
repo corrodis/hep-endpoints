@@ -3,7 +3,8 @@
 A per-user service on localhost that speaks the [IRI Facility API](https://github.com/doe-iri/iri-facility-api-docs),
 v1 at `/api/v1` and v2 at `/api/v2`, and runs the jobs through a hep-endpoints endpoint, so an IRI client runs a job here as it would at a DOE facility.
 It is not a facility service of any site. Backends (`HEPEP_IRI_BACKEND`): `eaf` (the default) and `local` (the
-machine the service runs on); the IRI code uses only the endpoint interface, so others can be added.
+machine the service runs on), or both in one service (`eaf,local`): one facility with several compute resources, as
+a client sees a DOE facility. The IRI code uses only the endpoint interface, so others can be added.
 
 ## Calls
 
@@ -33,7 +34,7 @@ v2 specification yet). It is the same service, sharing jobs and tasks, with thes
 - the file reads `ls`, `view`, `head`, `tail`, `stat`, `file`, `checksum`, `download` and `rm`, and the listing
   `filesystem/resources`, are POST with the arguments in a JSON body; the v1 forms answer 405;
 - `account/whoami` gives the user name;
-- `storage/locations/eaf-storage` describes the roots as the user's `project` space; `storage/access-endpoints` is
+- `storage/locations/storage` describes the roots as the user's `project` space; `storage/access-endpoints` is
   empty (no Globus, XRootD or S3 endpoint);
 - resource types and compressions are URNs (`urn:doe-iri:resource:compute`, `urn:doe-iri:compression:gzip`);
 - facility, sites and resources carry `_links` to themselves.
@@ -49,7 +50,7 @@ wait and output fetch. They are not dependencies; the test is skipped where they
 | `eaf-cpu` | a CPU server (`HEPEP_EAF_CPU_PROFILE`, `HEPEP_EAF_CPU_IMAGE`), 8 cores when tested |
 | `eaf-gpu` | a GPU slice, tried in the order of `HEPEP_EAF_SLICES`; 2 CPU cores |
 | `eaf-gpu-10gb`, `-20gb`, `-40gb` | exactly that slice; 2 CPU cores |
-| `eaf-storage` | the directories in `HEPEP_IRI_ROOTS` |
+| `storage` | the directories in `HEPEP_IRI_ROOTS`: the service's one storage resource, whatever the backends |
 
 Cores and memory asked for are recorded, not checked.
 
@@ -61,14 +62,12 @@ each minute, and fails after `HEPEP_EAF_LAUNCH_WAIT_S` (default 1 h).
 
 ## Local resources
 
-With `HEPEP_IRI_BACKEND=local` the service offers `local-cpu` (jobs on the machine it runs on) and `local-storage`
-(`HEPEP_IRI_ROOTS`). The machine is shared with interactive users, so jobs run within a budget (`HEPEP_LOCAL_*`,
+With the `local` backend the service offers `local-cpu`, jobs on the machine it runs on. The machine is shared with interactive users, so jobs run within a budget (`HEPEP_LOCAL_*`,
 see `hependpoints.local`): by default two at a time, with two cores and half the machine's memory between them, at
 `nice 10`, a day at most. Each job is pinned (`taskset`) to the cores it asks for (default 1) and learns their number
 from `HEPEP_CORES`/`OMP_NUM_THREADS`; its memory share (default 2 GB) is its address-space limit. A job that does
-not fit what is free waits as `queued`; one that exceeds the whole budget, or asks for a GPU, is refused. The
-bearer token is a file of the service's own, `HEPEP_IRI_TOKEN_FILE` (default `<state root>/iri/token`), written at
-the first start. In agent mode jobs run contained, with a `/proc` of their own.
+not fit what is free waits as `queued`; one that exceeds the whole budget, or asks for a GPU, is refused. In agent
+mode jobs run contained, with a `/proc` of their own.
 
 ## From a job description to a command
 
@@ -92,10 +91,15 @@ States: `new`, `queued`, `active`, `completed`, `failed` (with `exit_code`), `ca
 
 ## Login
 
-Every call except the status group needs the bearer token: with the EAF backend the user's EAF hub token, the
-content of `HEPEP_EAF_TOKEN_FILE` (mode 600); with the local backend the service's own token file; in agent mode
-the agent token. Localhost on a shared machine is open to all its users; the token is what keeps
-them out.
+Every call except the status group needs the bearer token. It is a secret of the service's own: the content of
+`HEPEP_IRI_TOKEN_FILE` (default `<state root>/iri/token`, mode 600), written at the first start and named in the
+service's first line; in agent mode the agent token. Localhost on a shared machine is open to all its users; the
+token is what keeps them out. The EAF hub token is used by the service for its own hub calls and is never a client's
+token.
+
+This is a stand-in (`hependpoints/iri/auth.py`): a facility's IRI service accepts tokens the facility issues and
+checks against its identity system, and learns from them who the caller is. Fermilab issues no such token for this
+per-user prototype; when it does, that module is the one to replace.
 
 ## Run it
 
@@ -119,7 +123,9 @@ Environment variables or lines of a preset (`HEPEP_PRESET`, see the README):
 
 | Variable | Meaning |
 |---|---|
+| `HEPEP_IRI_BACKEND` | `eaf` (default), `local`, or both: `eaf,local` |
 | `HEPEP_IRI_HOST`, `HEPEP_IRI_PORT` | where to listen (default `127.0.0.1`, `8460`) |
+| `HEPEP_IRI_TOKEN_FILE` | the service's bearer token (default `<state root>/iri/token`, written at the first start) |
 | `HEPEP_IRI_ROOTS` | directories the filesystem calls may touch, `:`-separated; must be mounted at the same path in the EAF servers |
 | `HEPEP_IRI_PROJECT` | the project `account/projects` reports |
 | `HEPEP_IRI_FACILITY_NAME`, `HEPEP_IRI_ORGANIZATION` | what `facility` reports |

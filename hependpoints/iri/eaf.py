@@ -3,15 +3,16 @@
   eaf-cpu        a CPU server
   eaf-gpu        a GPU slice, in the order of the slices setting (HEPEP_EAF_SLICES)
   eaf-gpu-10gb   exactly a 1g.10gb slice; eaf-gpu-20gb, eaf-gpu-40gb likewise
-  eaf-storage    the directories the filesystem calls serve (HEPEP_IRI_ROOTS, default the EAF job directory); they
-                 must lie on storage the EAF servers mount at the same path (HEPEP_EAF_SHARED_PREFIX)
+
+The directories the filesystem calls serve (HEPEP_IRI_ROOTS, default the EAF job directory) must lie on storage the
+EAF servers mount at the same path (HEPEP_EAF_SHARED_PREFIX).
 
 Jobs run in a named server of their own (HEPEP_EAF_SERVER_NAME, default "hepep"; "-" for the user's default server),
 so the server the user works in is never in the way. A job whose server cannot be had now (no free slice, a server
 in the way) waits as queued with the reason, for up to an hour (HEPEP_EAF_LAUNCH_WAIT_S), then fails.
 
-The bearer token of a request must be the hub token in HEPEP_EAF_TOKEN_FILE, the one the endpoint uses for its own
-hub calls; so the service holds no secret of its own, and the file must be readable by the user only. The endpoint
+The hub token in HEPEP_EAF_TOKEN_FILE is what the endpoint uses for its own hub calls; clients never send it (the
+service's bearer token is its own, see hependpoints.iri.auth). The endpoint
 runs with idle_stop="inline": the service's job loop stops the server it started once it falls idle. Its job records
 are kept apart from other users of the EAF endpoint, in <state root>/iri/eaf.
 
@@ -27,7 +28,6 @@ EAF server refuses to mount a new one, and binding its own would expose the envi
 """
 from __future__ import annotations
 
-import hmac
 import sys
 import time
 import urllib.request
@@ -36,9 +36,9 @@ from typing import Callable
 
 from .. import EndpointError, site
 from ..eaf import EAFEndpoint
-from .agent import agent_token_check, containment, ready_check
+from .agent import containment
 from .config import Settings
-from .resources import Backend, ComputeResource, StorageResource, Unavailable
+from .resources import Backend, ComputeResource
 
 GROUP = "eaf"
 SERVER_NAME = "hepep"
@@ -75,34 +75,17 @@ def build(cfg: Settings, endpoint: EAFEndpoint = None) -> Backend:
                   "not see files there", file=sys.stderr)
     Path(ep.workdir).mkdir(parents=True, exist_ok=True)
 
-    def check_token(token: str) -> bool:
-        try:
-            real = ep.hub._token()
-        except EndpointError as e:
-            raise Unavailable(str(e)) from None
-        return hmac.compare_digest(token.encode(), real.encode())
-
     contain = containment(cfg, mount_proc=False) if cfg.agent else None
+    hub_url = getattr(ep.hub, "hub", "")
+    alive = alive_check(hub_url) if hub_url else None
+    also = {"alive": alive, "contain": contain}
 
     compute = (
-        ComputeResource("eaf-cpu", ep, "A CPU server of the Elastic Analysis Facility (8 cores when tested); one job at a time.", group=GROUP),
+        ComputeResource("eaf-cpu", ep, "A CPU server of the Elastic Analysis Facility (8 cores when tested); one job at a time.", group=GROUP, **also),
         ComputeResource("eaf-gpu", ep, "A GPU slice (A100 MIG) of the Elastic Analysis Facility, in the configured "
-                        f"order ({', '.join(ep.slices)}); the server has few CPU cores (2 when tested); one job at a time.", gpu=True, group=GROUP),
+                        f"order ({', '.join(ep.slices)}); the server has few CPU cores (2 when tested); one job at a time.", gpu=True, group=GROUP, **also),
         *(ComputeResource(f"eaf-gpu-{gb}gb", ep, f"A {gb} GB GPU slice (A100 MIG, {sl}) of the Elastic Analysis "
-                          "Facility; the server has few CPU cores (2 when tested); one job at a time.", gpu=True, gpu_type=sl, group=GROUP)
+                          "Facility; the server has few CPU cores (2 when tested); one job at a time.", gpu=True, gpu_type=sl, group=GROUP, **also)
           for sl, gb in (("1g.10gb", 10), ("2g.20gb", 20), ("4g.40gb", 40))),
     )
-    storage = StorageResource("eaf-storage", tuple(roots), "Directories that the EAF servers and this machine both "
-                              "mount", group=GROUP)
-    hub_url = getattr(ep.hub, "hub", "")
-    if contain is None:
-        return Backend(compute=compute, storage=storage, check_token=check_token,
-                       alive=alive_check(hub_url) if hub_url else None,
-                       notes={"token_hint": "Send the EAF hub token (the one in HEPEP_EAF_TOKEN_FILE) as the bearer "
-                                            "token.", "startup_check": lambda: ep.hub._token()})
-
-    return Backend(compute=compute, storage=storage, check_token=agent_token_check(cfg.agent_token_file),
-                   alive=alive_check(hub_url) if hub_url else None, contain=contain,
-                   notes={"token_hint": "Send the agent token (the one in HEPEP_IRI_AGENT_TOKEN_FILE) as the bearer "
-                                        "token.", "startup_check": ready_check(cfg, contain, ep.hub._token),
-                          "mode": "agent"})
+    return Backend(compute=compute, roots=tuple(roots), startup_check=ep.hub._token)

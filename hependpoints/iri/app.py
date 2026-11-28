@@ -25,7 +25,7 @@ from . import VERSIONS
 from .config import Settings
 from .fs import MAX_BYTES as MAX_VIEW, Files, Refused
 from .jobs import JobStore, SpecError
-from .resources import Backend, Unavailable
+from .resources import Facility, Unavailable
 
 MAX_TASKS = 2000
 log = logging.getLogger("hependpoints.iri")
@@ -36,7 +36,7 @@ class Problem(Exception):
         self.status, self.title, self.detail = status, title, detail
 
 
-def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
+def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
     root = FastAPI(title=cfg.facility_name, version=__version__, docs_url=None, openapi_url=None, redoc_url=None)
     storage = backend.storage
     files = Files(storage.roots)
@@ -77,7 +77,7 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
             raise Problem(503, "Service Unavailable", str(e)) from None
         if not ok:
             raise Problem(401, "Unauthorized", ("no bearer token" if not token else "the bearer token is not the "
-                                                "user's") + ". " + backend.notes.get("token_hint", ""))
+                                                "user's") + ". " + backend.token_hint)
 
     auth = [Depends(user)]
 
@@ -110,11 +110,12 @@ def create_app(cfg: Settings, store: JobStore, backend: Backend) -> FastAPI:
 
         def resources(request: Request) -> list:
             b = base(request)
-            try:
-                site_up = "unknown" if backend.alive is None else ("up" if backend.alive() else "down")
-            except Exception:  # noqa: BLE001 -- a status page must not fail
-                site_up = "unknown"
-            rows = [(r.id, "compute", r.description, site_up, "compute", r.group) for r in backend.compute]
+            def up(r) -> str:
+                try:
+                    return "unknown" if r.alive is None else ("up" if r.alive() else "down")
+                except Exception:  # noqa: BLE001 -- a status page must not fail
+                    return "unknown"
+            rows = [(r.id, "compute", r.description, up(r), "compute", r.group) for r in backend.compute]
             rows.append((storage.id, "storage", storage.description + ": " + ", ".join(map(str, files.roots)),
                          "up" if all(p.is_dir() for p in files.roots) else "down", "filesystem", storage.group))
             return [linked({"id": rid, "name": rid, "description": desc, "last_modified": started, "group": group,
