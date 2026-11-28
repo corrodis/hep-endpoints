@@ -4,12 +4,15 @@
 
 The storage resource (`storage`) serves HEPEP_IRI_ROOTS; without that setting, the directories the first backend's
 jobs use. In agent mode it is the agent workspace, and every compute resource must come with a containment.
+
+  HEPEP_IRI_DCACHE_ROOT      a directory on dCache: offered as a second storage resource, `dcache-scratch`
+  HEPEP_IRI_DCACHE_XROOTD    the XRootD address of that directory, given to clients as its access endpoint
 """
 from __future__ import annotations
 
 import importlib
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence
 
 from .. import EndpointError, site
 from . import auth
@@ -60,5 +63,28 @@ def assemble(cfg: Settings, backends: Sequence[Backend]) -> Facility:
             check_token("")                         # the token file is there and private
         except Unavailable as e:
             raise EndpointError(str(e)) from None
-    return Facility(compute=compute, storage=StorageResource("storage", tuple(Path(r) for r in roots), what),
-                    check_token=check_token, token_hint=hint, startup_check=startup_check)
+    storages = [StorageResource("storage", tuple(Path(r) for r in roots), what)]
+    dcache = None if cfg.agent else site.setting("HEPEP_IRI_DCACHE_ROOT")
+    if dcache:
+        storages.append(dcache_storage(Path(dcache), site.setting("HEPEP_IRI_DCACHE_XROOTD")))
+    return Facility(compute=compute, storages=tuple(storages), check_token=check_token, token_hint=hint,
+                    startup_check=startup_check)
+
+
+#: What a write-once store offers of the filesystem calls: no copy in place, no links, no archives.
+DCACHE_COMMANDS = frozenset({"ls", "stat", "view", "head", "tail", "file", "checksum", "download", "mkdir", "upload",
+                             "rm", "mv"})
+
+
+def dcache_storage(root: Path, xrootd: Optional[str]) -> StorageResource:
+    """dCache scratch as a second storage resource: where grid jobs put large data, and where every resource that
+    has a grid token can read it. The filesystem calls serve small files there (a log, a listing); large files are
+    read and written directly through the access endpoint, which is what storage/access-endpoints is for."""
+    endpoints = ()
+    if xrootd:
+        endpoints = ({"id": "dcache-xrootd", "protocol": "xrootd", "display_name": "dCache XRootD door",
+                      "auth_type": "bearer token (WLCG)", "capabilities": ["list", "read", "write", "streaming"],
+                      "endpoint": xrootd},)
+    return StorageResource("dcache-scratch", (root,), "dCache scratch: large data, written once, purged when unused",
+                           logical_name="scratch", filesystem="dCache", write_once=True, commands=DCACHE_COMMANDS,
+                           access_endpoints=endpoints)

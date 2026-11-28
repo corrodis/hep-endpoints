@@ -45,11 +45,13 @@ def pack(directory: str, tar_path: Path, limit_mb: float) -> tuple:
     return hashlib.sha256(data).hexdigest(), len(data)
 
 
-def wrap(endpoint, staged: str, script: str) -> str:
+def wrap(endpoint, staged: str, script: str, data_out: str = "") -> str:
     """The job text for the endpoint: fetch and unpack the directory, run `script` (written against $W), pack the
-    work directory into the job's output."""
+    work directory into the job's output. `data_out`, if given, is a directory on storage the job can write to
+    directly, for large results: the job finds it in $<PREFIX>_DATA_OUT, and makes it before its first write."""
     job_dir, out = f"${endpoint.env.job_dir_var}", f"${endpoint.env.out_var}"
-    return (f'{WORK}="{job_dir}/work"; mkdir -p "${WORK}" || exit 96\n'
+    data = f"export {endpoint.env.var_prefix}_DATA_OUT={shlex.quote(data_out)}\n" if data_out else ""
+    return (data + f'{WORK}="{job_dir}/work"; mkdir -p "${WORK}" || exit 96\n'
             f'{endpoint.copy_command} {shlex.quote(staged)} "{job_dir}/in.tar" && tar -C "${WORK}" -xf '
             f'"{job_dir}/in.tar" || {{ echo "the job directory could not be fetched"; exit 96; }}\n'
             f"(\n{script})\nrc=$?\n"

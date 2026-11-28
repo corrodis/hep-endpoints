@@ -23,7 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .. import __version__
 from . import VERSIONS
 from .config import Settings
-from .fs import MAX_BYTES as MAX_VIEW, Files, Refused
+from .fs import MAX_BYTES as MAX_VIEW, Files, Refused, WriteOnceFiles
 from .jobs import JobStore, SpecError
 from .resources import Facility, Unavailable
 
@@ -38,8 +38,7 @@ class Problem(Exception):
 
 def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
     root = FastAPI(title=cfg.facility_name, version=__version__, docs_url=None, openapi_url=None, redoc_url=None)
-    storage = backend.storage
-    files = Files(storage.roots)
+    stores = {st.id: (st, (WriteOnceFiles if st.write_once else Files)(st.roots)) for st in backend.storages}
     compute_ids = [r.id for r in backend.compute]
     started = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     tasks: "OrderedDict[str, dict]" = OrderedDict()
@@ -116,8 +115,9 @@ def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
                 except Exception:  # noqa: BLE001 -- a status page must not fail
                     return "unknown"
             rows = [(r.id, "compute", r.description, up(r), "compute", r.group) for r in backend.compute]
-            rows.append((storage.id, "storage", storage.description + ": " + ", ".join(map(str, files.roots)),
-                         "up" if all(p.is_dir() for p in files.roots) else "down", "filesystem", storage.group))
+            for st, fs in stores.values():
+                rows.append((st.id, "storage", st.description + ": " + ", ".join(map(str, fs.roots)),
+                             "up" if all(p.is_dir() for p in fs.roots) else "down", "filesystem", st.group))
             return [linked({"id": rid, "name": rid, "description": desc, "last_modified": started, "group": group,
                             "current_status": status, "resource_type": kind_of(rtype),
                             "supported_endpoints": [endpoint],
@@ -267,12 +267,17 @@ def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
             return Response(status_code=204)
 
         # -- filesystem: done at once, reported as a finished task ---------------------------------------------------
-        def task(request: Request, resource_id: str, command: str, args: dict, work: Callable[[], object],
+        def task(request: Request, resource_id: str, command: str, args: dict, work: Callable[[object], object],
                  status_code: int = 200) -> JSONResponse:
-            if resource_id != storage.id:
-                raise Problem(404, "Not Found", f"{resource_id!r} is not a storage resource; use {storage.id}")
+            if resource_id not in stores:
+                raise Problem(404, "Not Found", f"{resource_id!r} is not a storage resource; use "
+                                                f"{' or '.join(stores)}")
+            st, fs = stores[resource_id]
+            if st.commands is not None and command not in st.commands:
+                raise Problem(501, "Not Implemented", f"filesystem/{command} is not offered on {st.id}"
+                              + (" (files there are written once)" if st.write_once else ""))
             try:
-                done = {"status": "completed", "result": {"output": work()}}
+                done = {"status": "completed", "result": {"output": work(fs)}}
             except Refused as e:
                 raise Problem(403, "Forbidden", str(e)) from None
             except ValueError as e:                     # a bad argument (mode, compression, pattern)
@@ -295,11 +300,11 @@ def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
         def fs_ls(request: Request, resource_id: str, path: str = "", showHidden: bool = False,
                   show_hidden: bool = False):
             hidden = showHidden or show_hidden
-            return task(request, resource_id, "ls", {"path": path}, lambda: files.ls(path, hidden))
+            return task(request, resource_id, "ls", {"path": path}, lambda files: files.ls(path, hidden))
 
         @v1_read(f"{PREFIX}/filesystem/view/{{resource_id}}", dependencies=auth)
         def fs_view(request: Request, resource_id: str, path: str = "", size: int = 5 * 1024 * 1024, offset: int = 0):
-            return task(request, resource_id, "view", {"path": path}, lambda: files.view(path, size, offset))
+            return task(request, resource_id, "view", {"path": path}, lambda files: files.view(path, size, offset))
 
         def head_or_tail(request, resource_id, path, lines, bytes_, tail, skip):
             if lines is not None and bytes_ is not None:
@@ -307,10 +312,10 @@ def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
             command = "tail" if tail else "head"
             if bytes_ is not None:
                 return task(request, resource_id, command, {"path": path, "bytes": bytes_},
-                            lambda: files.bytes(path, bytes_, tail=tail, skip=skip))
+                            lambda files: files.bytes(path, bytes_, tail=tail, skip=skip))
             n = 10 if lines is None else lines
             return task(request, resource_id, command, {"path": path, "lines": n},
-                        lambda: files.lines(path, n, tail=tail, skip=skip))
+                        lambda files: files.lines(path, n, tail=tail, skip=skip))
 
         @v1_read(f"{PREFIX}/filesystem/head/{{resource_id}}", dependencies=auth)
         def fs_head(request: Request, resource_id: str, path: str = "", lines: Optional[int] = Query(None, ge=0),
@@ -326,12 +331,12 @@ def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
 
         @v1_read(f"{PREFIX}/filesystem/stat/{{resource_id}}", dependencies=auth)
         def fs_stat(request: Request, resource_id: str, path: str = "", dereference: bool = False):
-            return task(request, resource_id, "stat", {"path": path}, lambda: files.stat(path, dereference))
+            return task(request, resource_id, "stat", {"path": path}, lambda files: files.stat(path, dereference))
 
         @app.post(f"{PREFIX}/filesystem/mkdir/{{resource_id}}", dependencies=auth)
         def fs_mkdir(request: Request, resource_id: str, body: dict = Body(...)):
             path, parent = body.get("path") or "", bool(body.get("parent", False))
-            return task(request, resource_id, "mkdir", {"path": path}, lambda: files.mkdir(path, parent), 201)
+            return task(request, resource_id, "mkdir", {"path": path}, lambda files: files.mkdir(path, parent), 201)
 
         @app.post(f"{PREFIX}/filesystem/upload/{{resource_id}}", dependencies=auth)
         async def fs_upload(request: Request, resource_id: str, path: str = Query(default=""),
@@ -339,44 +344,44 @@ def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
             if not path:
                 raise Problem(400, "Bad Request", "give the path of the file to write")
             data = await file.read()
-            return task(request, resource_id, "upload", {"path": path}, lambda: files.upload(path, data))
+            return task(request, resource_id, "upload", {"path": path}, lambda files: files.upload(path, data))
 
         @v1_read(f"{PREFIX}/filesystem/download/{{resource_id}}", dependencies=auth)
         def fs_download(request: Request, resource_id: str, path: str = ""):
-            return task(request, resource_id, "download", {"path": path}, lambda: files.download(path))
+            return task(request, resource_id, "download", {"path": path}, lambda files: files.download(path))
 
         @v1_read(f"{PREFIX}/filesystem/checksum/{{resource_id}}", dependencies=auth)
         def fs_checksum(request: Request, resource_id: str, path: str = ""):
-            return task(request, resource_id, "checksum", {"path": path}, lambda: files.checksum(path))
+            return task(request, resource_id, "checksum", {"path": path}, lambda files: files.checksum(path))
 
         @v1_read(f"{PREFIX}/filesystem/file/{{resource_id}}", dependencies=auth)
         def fs_file(request: Request, resource_id: str, path: str = ""):
-            return task(request, resource_id, "file", {"path": path}, lambda: files.file(path))
+            return task(request, resource_id, "file", {"path": path}, lambda files: files.file(path))
 
         @v1_rm(f"{PREFIX}/filesystem/rm/{{resource_id}}", dependencies=auth)
         def fs_rm(request: Request, resource_id: str, path: str = ""):
-            return task(request, resource_id, "rm", {"path": path}, lambda: removed(path))
+            return task(request, resource_id, "rm", {"path": path}, lambda files: removed(files, path))
 
-        def removed(path: str) -> str:
+        def removed(files, path: str) -> str:
             done = files.rm(path)
             log.info("filesystem rm: %s", done)         # every removal is in the service log
             return done
 
         if v2:                                          # the reads and rm take their arguments in a JSON body
-            def post(command: str, work: Callable[[dict], object]) -> None:
+            def post(command: str, work: Callable[[object, dict], object]) -> None:
                 @app.post(f"{PREFIX}/filesystem/{command}/{{resource_id}}", dependencies=auth, name=f"fs_{command}")
                 def route(request: Request, resource_id: str, body: dict = Body(...)):
                     path = body.get("path") or ""
-                    return task(request, resource_id, command, {"path": path}, lambda: work(body))
+                    return task(request, resource_id, command, {"path": path}, lambda files: work(files, body))
 
-            post("ls", lambda b: files.ls(b.get("path") or "", bool(b.get("showHidden"))))
-            post("view", lambda b: files.view(b.get("path") or "", int(b.get("size") or MAX_VIEW),
+            post("ls", lambda files, b: files.ls(b.get("path") or "", bool(b.get("showHidden"))))
+            post("view", lambda files, b: files.view(b.get("path") or "", int(b.get("size") or MAX_VIEW),
                                               int(b.get("offset") or 0)))
-            post("stat", lambda b: files.stat(b.get("path") or "", bool(b.get("dereference"))))
-            post("download", lambda b: files.download(b.get("path") or ""))
-            post("checksum", lambda b: files.checksum(b.get("path") or ""))
-            post("file", lambda b: files.file(b.get("path") or ""))
-            post("rm", lambda b: removed(b.get("path") or ""))
+            post("stat", lambda files, b: files.stat(b.get("path") or "", bool(b.get("dereference"))))
+            post("download", lambda files, b: files.download(b.get("path") or ""))
+            post("checksum", lambda files, b: files.checksum(b.get("path") or ""))
+            post("file", lambda files, b: files.file(b.get("path") or ""))
+            post("rm", lambda files, b: removed(files, b.get("path") or ""))
 
             @app.post(f"{PREFIX}/filesystem/head/{{resource_id}}", dependencies=auth)
             def fs_head_v2(request: Request, resource_id: str, body: dict = Body(...)):
@@ -393,25 +398,29 @@ def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
             def whoami():
                 return {"username": cfg.user}
 
-            def storage_resource(resource_id: str) -> None:
-                if resource_id != storage.id:
-                    raise Problem(404, "Not Found", f"{resource_id!r} is not a storage resource; use {storage.id}")
+            def storage_resource(resource_id: str):
+                if resource_id not in stores:
+                    raise Problem(404, "Not Found", f"{resource_id!r} is not a storage resource; use "
+                                                    f"{' or '.join(stores)}")
+                return stores[resource_id]
 
             @app.get(f"{PREFIX}/storage/locations/{{resource_id}}", dependencies=auth)
             def storage_locations(resource_id: str, logicalpath: Optional[str] = None, intent: Optional[str] = None,
                                   project: Optional[str] = None, allocation: Optional[str] = None):
-                storage_resource(resource_id)
-                if logicalpath not in (None, "project"):
-                    return []                           # the roots are the user's project space, nothing else
-                return [{"logical_name": "project", "path": str(r), "shared": False, "purge_policy_days": None,
+                st, fs = storage_resource(resource_id)
+                if logicalpath not in (None, st.logical_name):
+                    return []
+                return [{"logical_name": st.logical_name, "path": str(r), "filesystem": st.filesystem or None,
+                         "shared": False, "purge_policy_days": None,
                          "access": {"read": os.access(r, os.R_OK), "write": os.access(r, os.W_OK),
-                                    "execute": os.access(r, os.X_OK)}} for r in files.roots]
+                                    "execute": os.access(r, os.X_OK)}} for r in fs.roots]
 
             @app.get(f"{PREFIX}/storage/access-endpoints/{{resource_id}}", dependencies=auth)
             def storage_access_endpoints(resource_id: str, protocol: Optional[str] = None,
                                          endpoint_id: Optional[str] = None):
-                storage_resource(resource_id)
-                return []                               # no Globus, XRootD or S3 endpoint behind this service
+                st, _ = storage_resource(resource_id)       # how to reach the storage directly, for large data
+                return [{"resource_id": st.id, **e} for e in st.access_endpoints
+                        if protocol in (None, e.get("protocol")) and endpoint_id in (None, e.get("id"))]
 
         def source(body: dict) -> str:
             return body.get("path") or body.get("source_path") or ""
@@ -425,31 +434,31 @@ def create_app(cfg: Settings, store: JobStore, backend: Facility) -> FastAPI:
         def fs_cp(request: Request, resource_id: str, body: dict = Body(...)):
             src, dst = source(body), need(body, "target_path")
             return task(request, resource_id, "cp", {"path": src, "target_path": dst},
-                        lambda: files.cp(src, dst, bool(body.get("dereference", False))), 201)
+                        lambda files: files.cp(src, dst, bool(body.get("dereference", False))), 201)
 
         @app.post(f"{PREFIX}/filesystem/mv/{{resource_id}}", dependencies=auth)
         def fs_mv(request: Request, resource_id: str, body: dict = Body(...)):
             src, dst = source(body), need(body, "target_path")
-            return task(request, resource_id, "mv", {"path": src, "target_path": dst}, lambda: files.mv(src, dst), 201)
+            return task(request, resource_id, "mv", {"path": src, "target_path": dst}, lambda files: files.mv(src, dst), 201)
 
         @app.post(f"{PREFIX}/filesystem/symlink/{{resource_id}}", dependencies=auth)
         def fs_symlink(request: Request, resource_id: str, body: dict = Body(...)):
             src, link = source(body), need(body, "link_path")
             return task(request, resource_id, "symlink", {"path": src, "link_path": link},
-                        lambda: files.symlink(src, link), 201)
+                        lambda files: files.symlink(src, link), 201)
 
         @app.post(f"{PREFIX}/filesystem/compress/{{resource_id}}", dependencies=auth)
         def fs_compress(request: Request, resource_id: str, body: dict = Body(...)):
             src, dst = source(body), need(body, "target_path")
             return task(request, resource_id, "compress", {"path": src, "target_path": dst},
-                        lambda: files.compress(src, dst, body.get("match_pattern"), bool(body.get("dereference", False)),
+                        lambda files: files.compress(src, dst, body.get("match_pattern"), bool(body.get("dereference", False)),
                                                compression(body)), 201)
 
         @app.post(f"{PREFIX}/filesystem/extract/{{resource_id}}", dependencies=auth)
         def fs_extract(request: Request, resource_id: str, body: dict = Body(...)):
             src, dst = source(body), need(body, "target_path")
             return task(request, resource_id, "extract", {"path": src, "target_path": dst},
-                        lambda: files.extract(src, dst, compression(body)), 201)
+                        lambda files: files.extract(src, dst, compression(body)), 201)
 
         def fs_missing(command: str, resource_id: str):
             if command in ("ls", "view", "head", "tail", "stat", "mkdir", "upload", "download", "checksum", "file", "rm",

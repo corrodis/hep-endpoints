@@ -224,3 +224,55 @@ def test_the_host_setup_reaches_ifdh_only(tmp_path):
     run = lambda cmd: subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True).stdout.strip()
     assert run("ifdh cp a b") == "Usage: ifdh; MARK=set-by-setup"          # ifdh runs with the setup
     assert run('echo "${MARK:-unset}"') == "unset"                          # nothing else does
+
+
+def test_dcache_scratch_is_a_second_storage_and_jobs_write_large_data_there(tmp_path, monkeypatch):
+    """dCache scratch as a storage resource: described for direct access (v2), a few file calls for small files,
+    written once; a grid job learns where it may write large results and they are found there."""
+    grid_root = tmp_path / "dcache"                                  # the fake grid's "dCache" is this directory
+    monkeypatch.setenv("HEPEP_IRI_DCACHE_ROOT", str(grid_root))
+    monkeypatch.setenv("HEPEP_IRI_DCACHE_XROOTD", "root://door.example:1094//store/scratch/u")
+    svc = GridService(tmp_path, monkeypatch)
+    listed = {r["id"]: r["resource_type"] for r in svc.http.get("/api/v1/status/resources").json()}
+    assert listed["dcache-scratch"] == "storage" and listed["storage"] == "storage"
+    v2 = lambda method, path, **kw: svc.http.request(method, f"/api/v2/{path}",
+                                                     headers={"Authorization": f"Bearer {svc.token}"}, **kw)
+    [loc] = v2("GET", "storage/locations/dcache-scratch").json()
+    assert loc["logical_name"] == "scratch" and loc["filesystem"] == "dCache" and loc["path"] == str(grid_root)
+    [ep] = v2("GET", "storage/access-endpoints/dcache-scratch").json()
+    assert ep["protocol"] == "xrootd" and ep["endpoint"].startswith("root://door.example") \
+        and "streaming" in ep["capabilities"] and ep["resource_id"] == "dcache-scratch"
+    assert v2("GET", "storage/access-endpoints/storage").json() == []       # the working storage has none
+
+    d = svc.ws / "j"
+    d.mkdir()
+    (d / "run.sh").write_text('ifdh mkdir_p "$HEPEP_DATA_OUT" && echo big > big.root && '
+                              'ifdh cp big.root "$HEPEP_DATA_OUT/big.root" && rm big.root\n')
+    jid = svc.call("POST", "compute/job/grid", json=job(d)).json()["id"]
+    svc.status(jid)
+    assert svc.grid.run(svc.grid_id(), tmp_path).returncode == 0
+    st = svc.status(jid)
+    assert st["state"] == "completed" and not (d / "big.root").exists()      # the large file did not travel back
+    data_out = st["meta_data"]["data_out"]
+    assert data_out == f"{grid_root}/out/{jid}/data"
+
+    def out(response):
+        assert response.status_code in (200, 201), response.text
+        t = svc.call("GET", f"task/{response.json()['task_id']}").json()
+        assert t["status"] == "completed", t
+        return t["result"]["output"]
+    assert [e["name"] for e in out(svc.call("GET", "filesystem/ls/dcache-scratch", params={"path": data_out}))] \
+        == ["big.root"]
+    assert out(svc.call("GET", "filesystem/view/dcache-scratch",
+                        params={"path": f"{data_out}/big.root"}))["content"] == "big\n"
+    # written once: an upload does not replace a file; what a write-once store cannot do is not offered
+    up = lambda name, data: svc.call("POST", "filesystem/upload/dcache-scratch", params={"path": f"{data_out}/{name}"},
+                                     files={"file": (name, data, "application/octet-stream")})
+    assert out(up("note.txt", b"one")) == f"{data_out}/note.txt"
+    t = svc.call("GET", f"task/{up('note.txt', b'two').json()['task_id']}").json()
+    assert t["status"] == "failed" and (grid_root / "out" / jid / "data" / "note.txt").read_text() == "one"
+    r = svc.call("POST", "filesystem/cp/dcache-scratch", json={"path": f"{data_out}/note.txt",
+                                                               "target_path": f"{data_out}/copy.txt"})
+    assert r.status_code == 501 and "written once" in r.json()["detail"]
+    assert svc.call("GET", "filesystem/view/dcache-scratch", params={"path": str(d / "run.sh")}).status_code == 403
+    assert svc.call("GET", "filesystem/view/storage", params={"path": f"{data_out}/big.root"}).status_code == 403

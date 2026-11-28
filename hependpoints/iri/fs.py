@@ -256,3 +256,24 @@ class Files:
         except tarfile.TarError as e:               # not an archive, or a member that would leave target_path
             raise OSError(f"{type(e).__name__}: {e}") from None
         return self._entry(t)
+
+
+class WriteOnceFiles(Files):
+    """Storage whose files are written once and whose listings are costly (dCache): an upload never replaces a
+    file, and a listing is refused beyond MAX_LIST entries rather than asking the name server about each."""
+    MAX_LIST = 1000
+
+    def ls(self, path: str, show_hidden: bool = False) -> list[dict]:
+        p = self.resolve(path)
+        if p.is_dir() and sum(1 for _ in os.scandir(p)) > self.MAX_LIST:
+            raise Refused(f"{path} has more than {self.MAX_LIST} entries; list a subdirectory")
+        return super().ls(path, show_hidden)
+
+    def upload(self, path: str, data: bytes) -> str:
+        if len(data) > MAX_BYTES:
+            raise Refused(f"the file is larger than {MAX_BYTES} bytes")
+        p = self.resolve(path)
+        with open(p, "xb") as fh:                   # fails if it exists: files here are written once
+            fh.write(data)
+        return str(p)
+

@@ -37,6 +37,11 @@ class StorageResource:
     roots: Tuple[Path, ...]
     description: str
     group: str = ""
+    logical_name: str = "project"                   # v2 storage/locations: home, scratch, project, ...
+    filesystem: str = ""                            # a label, e.g. "dCache"
+    write_once: bool = False                        # files cannot be overwritten or appended to (dCache)
+    commands: Optional[frozenset] = None            # the filesystem calls offered; None: all the service has
+    access_endpoints: Tuple[dict, ...] = ()         # v2 storage/access-endpoints: how to reach it directly
 
 
 @dataclass
@@ -52,10 +57,14 @@ class Backend:
 class Facility:
     """The whole service: every backend's compute resources, the storage, and who may use them."""
     compute: Tuple[ComputeResource, ...]
-    storage: StorageResource
+    storages: Tuple[StorageResource, ...]           # the first is the main one (working files)
     check_token: Callable[[str], bool]              # True when the bearer token is accepted; may raise Unavailable
     token_hint: str = ""
     startup_check: Optional[Callable[[], None]] = None
+
+    @property
+    def storage(self) -> StorageResource:
+        return self.storages[0]
 
 
 class Unavailable(Exception):

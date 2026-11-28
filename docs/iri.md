@@ -50,7 +50,7 @@ wait and output fetch. They are not dependencies; the test is skipped where they
 | `eaf-cpu` | a CPU server (`HEPEP_EAF_CPU_PROFILE`, `HEPEP_EAF_CPU_IMAGE`), 8 cores when tested |
 | `eaf-gpu` | a GPU slice, tried in the order of `HEPEP_EAF_SLICES`; 2 CPU cores |
 | `eaf-gpu-10gb`, `-20gb`, `-40gb` | exactly that slice; 2 CPU cores |
-| `storage` | the directories in `HEPEP_IRI_ROOTS`: the service's one storage resource, whatever the backends |
+| `storage` | the directories in `HEPEP_IRI_ROOTS`: the service's working storage, whatever the backends |
 
 Cores and memory asked for are recorded, not checked.
 
@@ -80,8 +80,25 @@ would have run; while the stop file (`<state>/grid/STOP`) exists nothing is subm
 A worker does not see the service's files. The job's directory (required, at most 100 MB) is packed, put on dCache
 scratch, unpacked on the worker, and its state at the end is unpacked over the original when the job has ended; every
 path of the description must lie in it. So files appear when the job ends, not while it runs, and large data does not
-belong in the directory: a job writes it to dCache itself. An idle job is `queued`, with the queue's state in its
-status; the queue is asked about a job once a minute.
+belong in the directory: a job writes it to dCache itself, into the directory named by `$HEPEP_DATA_OUT` (its own,
+under the endpoint's output directory, which is all its token may write to; it makes it before the first write, and
+the job's status names it in `meta_data.data_out`). A job can read any file its token may read by streaming it
+(XRootD, WebDAV) instead of copying it. An idle job is `queued`, with the queue's state in its status; the queue is
+asked about a job once a minute.
+
+### dCache scratch as storage
+
+With `HEPEP_IRI_DCACHE_ROOT` the service has a second storage resource, `dcache-scratch`: where grid jobs put large
+results. Storage is a filesystem, not a property of a backend: `storage` holds the working files of jobs that mount
+it (the EAF, the local machine), `dcache-scratch` holds large data and is all a grid job reaches.
+
+- Files there are written once and listings are costly, so it offers only `ls`, `stat`, `view`, `head`, `tail`,
+  `file`, `checksum`, `download`, `mkdir`, `upload` (never over an existing file), `rm` and `mv`; the other calls
+  answer 501. A listing of more than 1000 entries is refused.
+- The filesystem calls carry small files (5 MB at most, by the specification). Large files are read and written
+  directly: v2's `storage/access-endpoints/dcache-scratch` gives the XRootD address (`HEPEP_IRI_DCACHE_XROOTD`), to
+  be used with the client's own grid token, and `storage/locations/dcache-scratch` describes it (`scratch`, dCache).
+- Scratch is purged when unused: nothing is kept there.
 
 The service never obtains credentials: the user's grid token must be valid in the shell that starts it (a vault
 token lasts days; jobsub renews the short bearer tokens from it). There is no agent mode on the grid yet. The
@@ -145,6 +162,7 @@ Environment variables or lines of a preset (`HEPEP_PRESET`, see the README):
 | `HEPEP_IRI_BACKEND` | `eaf` (default), `local`, `grid`, or several: `eaf,local,grid` |
 | `HEPEP_IRI_HOST`, `HEPEP_IRI_PORT` | where to listen (default `127.0.0.1`, `8460`) |
 | `HEPEP_IRI_TOKEN_FILE` | the service's bearer token (default `<state root>/iri/token`, written at the first start) |
+| `HEPEP_IRI_DCACHE_ROOT`, `HEPEP_IRI_DCACHE_XROOTD` | a dCache directory as the second storage resource `dcache-scratch`, and its XRootD address |
 | `HEPEP_IRI_ROOTS` | directories the filesystem calls may touch, `:`-separated; must be mounted at the same path in the EAF servers |
 | `HEPEP_IRI_PROJECT` | the project `account/projects` reports |
 | `HEPEP_IRI_FACILITY_NAME`, `HEPEP_IRI_ORGANIZATION` | what `facility` reports |

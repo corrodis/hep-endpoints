@@ -327,7 +327,13 @@ class JobStore:
                         job.meta["staged"] = staged
                         self._save(job)
                     tar.unlink(missing_ok=True)
-                script = remote.wrap(ep, job.meta["staged"], job.script)
+                # large results go to storage the job writes to directly: a directory of its own under the
+                # endpoint's output directory, which is all its token may write to
+                out_dir = getattr(ep, "output_dir", "")
+                data_out = f"{out_dir}/{job.id}/data" if out_dir else ""
+                script = remote.wrap(ep, job.meta["staged"], job.script, data_out)
+                if data_out:
+                    job.meta["data_out"] = data_out
             rec = ep.submit(job.id, script, Resources(**job.resources), **extra)
             with self._lock:
                 job.handed = True
