@@ -285,7 +285,7 @@ class JobStore:
         if job.cancel and not job.handed:
             return self._set(job, "canceled", "canceled before it was launched")
         if not job.handed:
-            self._set(job, "queued", "launching (a server is started if none runs)")
+            self._set(job, "queued", "handed to the endpoint")
             extra = {"contain": self.contain} if self.contain is not None else {}
             rec = ep.submit(job.id, job.script, Resources(**job.resources), **extra)
             with self._lock:

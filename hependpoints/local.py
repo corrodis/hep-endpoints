@@ -217,7 +217,7 @@ class LocalEndpoint:
             return JobStatus(**rec.final)
         if not rec.resources.get("launched_at"):
             ahead = [r.handle for r in self._queue()].index(handle)
-            return JobStatus("working", f"queued ({ahead} ahead): waiting for cores or memory", "", rec.job_id,
+            return JobStatus("working", f"waiting for cores or memory ({ahead} ahead)", "", rec.job_id,
                              queued=True)
         js = self._job_state(rec)
         if js.state != "working":
