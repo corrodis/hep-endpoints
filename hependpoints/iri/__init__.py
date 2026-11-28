@@ -12,8 +12,9 @@ the part of the IRI Facility API v1 that a job needs:
                 cp, mv, rm, symlink, compress, extract (not chmod, chown)            (files as the user)
     task        task, task/{id} (GET, DELETE)                                           (filesystem results)
 
-Behind it is one backend (``HEPEP_IRI_BACKEND``; today ``eaf``), which supplies the endpoint, the IRI resources, the
-storage roots and the check of the bearer token. The IRI code itself uses only the endpoint interface
+Behind it are one or more backends (``HEPEP_IRI_BACKEND``: ``eaf``, ``local``), each supplying compute resources
+with their endpoint; together they are one facility (hependpoints.iri.facility), with the service's storage roots
+and its check of the bearer token (hependpoints.iri.auth). The IRI code itself uses only the endpoint interface
 (submit / status / cancel, JobStatus.queued and exit_code, and tick() where the endpoint has it).
 
 Settings (environment, or a preset, see hependpoints.site):
