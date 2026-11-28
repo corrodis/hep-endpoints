@@ -172,3 +172,42 @@ def test_only_the_analysis_role_and_no_agent_mode(tmp_path, monkeypatch):
     monkeypatch.delenv("HEPEP_JOBSUB_ROLE")
     with pytest.raises(site.SiteConfigError, match="no agent mode"):
         build(Settings(backend="grid", state_dir=tmp_path, agent=True, agent_workspace=tmp_path))
+
+
+def test_credentials_are_checked_at_start_and_kept_alive(tmp_path, monkeypatch):
+    from hependpoints import EndpointError
+    from hependpoints.iri.grid import Credentials
+    from hependpoints.runners import local_runner
+    flag = tmp_path / "token-ok"
+    command = f'echo run >> {tmp_path}/runs; test -e {flag} || {{ echo "no vault token" >&2; exit 1; }}'
+    svc = GridService(tmp_path, monkeypatch)
+    now = [1000.0]
+    svc.ep.credentials = Credentials(command, local_runner(), every_s=1800, clock=lambda: now[0])
+    fac = assemble(svc.cfg, [build(svc.cfg, endpoint=svc.ep)])
+    with pytest.raises(EndpointError, match="no valid grid credentials.*no vault token.*kinit"):
+        fac.startup_check()                                       # the service would refuse to start
+    flag.write_text("")
+    fac.startup_check()
+    d = svc.ws / "j"
+    d.mkdir()
+    (d / "run.sh").write_text("true\n")
+    assert svc.call("POST", "compute/job/grid", json=job(d)).status_code == 200
+    runs = lambda: len((tmp_path / "runs").read_text().split())
+    n = runs()
+    svc.store.step()                                              # not due: the command is not run on every pass
+    assert runs() == n
+    now[0] += 1801
+    svc.store.step()                                              # due: renewed
+    assert runs() == n + 1 and svc.ep.credentials.ok
+    flag.unlink()                                                 # the vault token ran out
+    now[0] += 1801
+    svc.store.step()
+    status = {x["id"]: x["current_status"] for x in svc.http.get("/api/v1/status/resources").json()}
+    assert status["grid"] == "down"
+    r = svc.call("POST", "compute/job/grid", json=job(d))
+    assert r.status_code == 400 and "could not be renewed" in r.json()["detail"] and "kinit" in r.json()["detail"]
+    flag.write_text("")                                           # the user renewed; retried within a minute
+    now[0] += 61
+    svc.store.step()
+    assert svc.ep.credentials.ok
+    assert {x["id"]: x["current_status"] for x in svc.http.get("/api/v1/status/resources").json()}["grid"] == "up"

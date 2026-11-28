@@ -20,18 +20,32 @@ hependpoints.jobsub), and two of this backend's:
   HEPEP_JOBSUB_HOST_SETUP    a shell line that makes the grid commands (ifdh) available on this host; run once at
                              start, and its environment is used for every command
   HEPEP_JOBSUB_WORKER_SETUP  the same for the worker, run first in every job
+  HEPEP_GRID_TOKEN_COMMAND   a command that gets or renews the grid token without asking anyone anything (for
+                             htgettoken: with --nooidc --nossh), and fails when it cannot
+  HEPEP_GRID_TOKEN_EVERY_S   how often it is run (default 1800)
 
 A worker does not see the service's files, so a job's directory is carried to it and back (hependpoints.iri.remote).
-The endpoint never obtains credentials: the user's grid token must be valid where the service runs. There is no
-agent mode on the grid yet: a job there runs with the user's token.
+
+Credentials. The grid commands need the user's grid token: a bearer token of a few hours, renewed from a vault token
+of some days, which is got with the user's Kerberos ticket. With HEPEP_GRID_TOKEN_COMMAND the service checks at start
+that the command succeeds (and refuses to start otherwise, saying what to do), and runs it again regularly: that
+renews the bearer token for as long as the vault token lasts, and the vault token for as long as the Kerberos ticket
+does. When it fails, the resource is "down" with the reason and takes no new jobs; jobs already on the grid keep
+their place and are asked about again once the user has renewed the credentials (kinit, then the token command),
+with no restart. The service never runs kinit and never starts a login that needs a person.
+
+There is no agent mode on the grid yet: a job there runs with the user's token.
 """
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
+from typing import Callable, Optional
 
 from .. import EndpointError, JobRecord, Resources, site
 from ..jobsub import JobsubEndpoint
@@ -41,14 +55,47 @@ from .resources import Backend, ComputeResource
 
 GROUP = "grid"
 ROLES = ("", "Analysis")                    # never a production role from this service
+log = logging.getLogger("hependpoints.iri")
+
+
+class Credentials:
+    """The grid token, kept alive with a command that needs no person (see the module text)."""
+
+    def __init__(self, command: str, run: Callable, every_s: float = 1800.0, clock: Callable[[], float] = time.time):
+        self.command, self.run, self.every_s, self.clock = command, run, every_s, clock
+        self.ok, self.reason, self.checked = True, "", None
+
+    def refresh(self, force: bool = False) -> bool:
+        """Run the command if it is due (sooner while it fails); True when the credentials are good."""
+        due = self.every_s if self.ok else min(60.0, self.every_s)
+        if not force and self.checked is not None and self.clock() - self.checked < due:
+            return self.ok
+        try:
+            p = self.run(["bash", "-c", self.command], None, 120)
+            ok, why = p.returncode == 0, (p.stderr or p.stdout or b"").decode(errors="replace").strip()[-300:]
+        except (OSError, subprocess.SubprocessError) as e:
+            ok, why = False, str(e)
+        if ok != self.ok or self.checked is None:
+            log.info("grid credentials: %s", "good" if ok else f"NOT VALID ({why or 'the token command failed'})")
+        self.ok, self.checked = ok, self.clock()
+        self.reason = "" if ok else ("the grid token could not be renewed: " + (why or "the token command failed")
+                                     + "; renew your credentials (kinit, then the token command)")
+        return ok
 
 
 class CappedJobsub(JobsubEndpoint):
     """The jobsub endpoint with this backend's caps, dry run and stop file."""
 
-    def __init__(self, max_cores: int, max_mem_gb: float, stop_file: Path, dry_run: bool, **kw):
+    def __init__(self, max_cores: int, max_mem_gb: float, stop_file: Path, dry_run: bool,
+                 credentials: Optional[Credentials] = None, **kw):
         super().__init__(**kw)
         self.max_cores, self.max_mem_gb, self.stop_file, self.dry_run = max_cores, max_mem_gb, stop_file, dry_run
+        self.credentials = credentials
+
+    def tick(self) -> None:
+        """Called by the service's job loop on every pass: renew the token when it is due."""
+        if self.credentials is not None:
+            self.credentials.refresh()
 
     def stopped(self) -> bool:
         return self.stop_file.exists()
@@ -56,6 +103,8 @@ class CappedJobsub(JobsubEndpoint):
     def admit_resources(self, r: Resources) -> None:
         if self.stopped():
             raise EndpointError(f"grid: submissions are stopped ({self.stop_file} exists)")
+        if self.credentials is not None and not self.credentials.ok:
+            raise EndpointError("grid: " + self.credentials.reason)
         if r.gpus:
             raise EndpointError("grid: no GPU jobs from this service yet")
         if r.cores > self.max_cores:
@@ -99,7 +148,10 @@ def build(cfg: Settings, endpoint: JobsubEndpoint = None) -> Backend:
     if ep is None:
         setup = site.setting("HEPEP_JOBSUB_HOST_SETUP")
         env = host_environment(setup) if setup else None
-        ep = CappedJobsub(
+        command = site.setting("HEPEP_GRID_TOKEN_COMMAND")
+        creds = Credentials(command, local_runner(env), site.number("HEPEP_GRID_TOKEN_EVERY_S", 1800)) if command \
+            else None
+        ep = CappedJobsub(credentials=creds, 
             max_cores=int(site.number("HEPEP_GRID_MAX_CORES", 1)), max_mem_gb=site.number("HEPEP_GRID_MAX_MEM_GB", 4),
             stop_file=stop_file, dry_run=(site.setting("HEPEP_GRID_DRY_RUN") or "").lower() in ("1", "true", "yes"),
             state_dir=state, name="grid", max_minutes=site.number("HEPEP_GRID_MAX_MINUTES", 480),
@@ -111,11 +163,16 @@ def build(cfg: Settings, endpoint: JobsubEndpoint = None) -> Backend:
     path = (env or os.environ).get("PATH", "")
 
     def alive() -> bool:
-        return not ep.stopped() and shutil.which("jobsub_submit", path=path) is not None
+        creds = getattr(ep, "credentials", None)
+        return (not ep.stopped() and shutil.which("jobsub_submit", path=path) is not None
+                and (creds is None or creds.ok))
 
     def startup_check() -> None:
+        creds = getattr(ep, "credentials", None)
         if not ep.host and shutil.which("jobsub_submit", path=path) is None:
             raise EndpointError("grid: jobsub_submit is not on the PATH of this host")
+        if creds is not None and not creds.refresh(force=True):
+            raise EndpointError("grid: no valid grid credentials. " + creds.reason + ", then start again")
 
     compute = (ComputeResource(
         "grid", ep, f"The FNAL grid through jobsub, one job per IRI job (group {ep.group}, Analysis role). Limits of "
