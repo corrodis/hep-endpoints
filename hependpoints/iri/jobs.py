@@ -296,7 +296,7 @@ class JobStore:
                 if job.handed:
                     self._set(job, job.state, f"the last check failed: {e}"[:300])
                 else:                               # the launch was refused (no capacity, a server in the way)
-                    self._set(job, "failed", str(e)[:300])
+                    self._set(job, "failed", str(e)[:1500])
         seen = set()
         for r in self.resources.values():
             ep = r.endpoint
