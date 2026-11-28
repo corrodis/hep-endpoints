@@ -365,14 +365,16 @@ class JobsubEndpoint:
         jd = shlex.quote(self._jobdir(handle))
         argv = " ".join(shlex.quote(a) for a in self.submit_argv(handle, token, resources))
         try:
-            out = self._sh(f"set -e; mkdir -p {jd}; cat > {jd}/job.sh; chmod 0700 {jd}/job.sh; cd {jd}; {argv}",
+            # stderr too: when jobsub_submit gives up (for example in its credential step) it can still exit 0, and
+            # the reason is only there
+            out = self._sh(f"set -e; mkdir -p {jd}; cat > {jd}/job.sh; chmod 0700 {jd}/job.sh; cd {jd}; {argv} 2>&1",
                            stdin=body.encode())
             ids = parse_submit(out)
             if len(ids) != 1 or not JOB_ID.fullmatch(ids[0]):
                 if ids:
                     intent["unsupported_ack"] = ",".join(ids)[:200]
                     durable_json(intents._path(handle), intent)
-                raise EndpointError(f"no single job id in the jobsub_submit output: {out[-300:]!r}")
+                raise EndpointError(f"no single job id in the jobsub_submit output: {out[-1200:]!r}")
             return self._adopt(intent, ids[0])
         except (EndpointError, OSError) as exc:
             raise EndpointError(f"{handle!r}: submission outcome uncertain; intent retained; retry the same request "
