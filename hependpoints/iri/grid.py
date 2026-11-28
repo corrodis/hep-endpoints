@@ -17,8 +17,9 @@ jobs and this service is not yet trusted with many:
 The endpoint's own settings are HEPEP_JOBSUB_* (group, workdir, output_dir, stage_dir, image, disk; see
 hependpoints.jobsub), and two of this backend's:
 
-  HEPEP_JOBSUB_HOST_SETUP    a shell line that makes the grid commands (ifdh) available on this host; run once at
-                             start, and its environment is used for every command
+  HEPEP_JOBSUB_HOST_SETUP    a shell line that makes ifdh available on this host. It is run for ifdh only (through
+                             a small wrapper), never for jobsub_submit and its credential helpers, which must
+                             see the user's plain environment
   HEPEP_JOBSUB_WORKER_SETUP  the same for the worker, run first in every job
   HEPEP_GRID_TOKEN_COMMAND   a command that gets or renews the grid token without asking anyone anything (for
                              htgettoken: with --nooidc --nossh), and fails when it cannot
@@ -126,13 +127,22 @@ class CappedJobsub(JobsubEndpoint):
         return super().submit(handle, script, resources)
 
 
-def host_environment(setup: str) -> dict:
-    """The environment after `setup` (a shell line) ran in a clean login-like shell: used for every grid command."""
-    p = subprocess.run(["bash", "-c", f"{setup} >/dev/null 2>&1; env -0"], capture_output=True, timeout=600)
-    env = dict(e.split("=", 1) for e in p.stdout.decode(errors="replace").split("\0") if "=" in e)
-    if "PATH" not in env:
-        raise EndpointError(f"grid: HEPEP_JOBSUB_HOST_SETUP gave no environment (exit {p.returncode})")
-    return env
+def host_environment(setup: str, bin_dir: Path) -> dict:
+    """This process's environment with an `ifdh` in front that runs `setup` (a shell line) first. Only ifdh gets
+    the setup: a product setup changes library and Python paths, and jobsub_submit's credential helper failed with
+    them (2026-11-27)."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    wrapper = bin_dir / "ifdh"
+    q = shlex.quote(str(bin_dir))
+    wrapper.write_text("#!/bin/bash\n# written by hependpoints.iri.grid: ifdh with its setup, for this command only\n"
+                       f'PATH=$(printf %s "$PATH" | sed -e "s|^"{q}":||")\n{setup} >/dev/null 2>&1\n'
+                       'exec ifdh "$@"\n')
+    wrapper.chmod(0o700)
+    p = subprocess.run([str(wrapper), "--help"], capture_output=True, timeout=600)
+    if b"Usage" not in p.stdout + p.stderr:
+        raise EndpointError("grid: HEPEP_JOBSUB_HOST_SETUP does not give a working ifdh: "
+                            + (p.stderr or p.stdout).decode(errors="replace").strip()[-200:])
+    return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
 
 
 def build(cfg: Settings, endpoint: JobsubEndpoint = None) -> Backend:
@@ -147,7 +157,7 @@ def build(cfg: Settings, endpoint: JobsubEndpoint = None) -> Backend:
     env = None
     if ep is None:
         setup = site.setting("HEPEP_JOBSUB_HOST_SETUP")
-        env = host_environment(setup) if setup else None
+        env = host_environment(setup, state / "bin") if setup else None
         command = site.setting("HEPEP_GRID_TOKEN_COMMAND")
         creds = Credentials(command, local_runner(env), site.number("HEPEP_GRID_TOKEN_EVERY_S", 1800)) if command \
             else None

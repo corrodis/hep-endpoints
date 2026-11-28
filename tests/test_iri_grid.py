@@ -211,3 +211,16 @@ def test_credentials_are_checked_at_start_and_kept_alive(tmp_path, monkeypatch):
     svc.store.step()
     assert svc.ep.credentials.ok
     assert {x["id"]: x["current_status"] for x in svc.http.get("/api/v1/status/resources").json()}["grid"] == "up"
+
+
+def test_the_host_setup_reaches_ifdh_only(tmp_path):
+    import subprocess
+    from hependpoints.iri.grid import host_environment
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "ifdh").write_text('#!/bin/bash\necho "Usage: ifdh; MARK=$MARK"\n')
+    (tools / "ifdh").chmod(0o755)
+    env = host_environment(f"export PATH={tools}:$PATH MARK=set-by-setup", tmp_path / "bin")
+    run = lambda cmd: subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True).stdout.strip()
+    assert run("ifdh cp a b") == "Usage: ifdh; MARK=set-by-setup"          # ifdh runs with the setup
+    assert run('echo "${MARK:-unset}"') == "unset"                          # nothing else does
