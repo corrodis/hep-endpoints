@@ -3,7 +3,8 @@
 A per-user service on localhost that speaks the [IRI Facility API](https://github.com/doe-iri/iri-facility-api-docs),
 v1 at `/api/v1` and v2 at `/api/v2`, and runs the jobs through a hep-endpoints endpoint, so an IRI client runs a job here as it would at a DOE facility.
 It is not a facility service of any site. Backends (`HEPEP_IRI_BACKEND`): `eaf` (the default), `local` (the
-machine the service runs on) and `grid` (the FNAL grid through jobsub), or several in one service (`eaf,local,grid`): one facility with several compute resources, as
+machine the service runs on), `grid` (the FNAL grid through jobsub) and `slurm` (a Slurm cluster reached by ssh), or
+several in one service (`eaf,local,grid,slurm`): one facility with several compute resources, as
 a client sees a DOE facility. The IRI code uses only the endpoint interface, so others can be added.
 
 ## Calls
@@ -105,6 +106,22 @@ token lasts days; jobsub renews the short bearer tokens from it). There is no ag
 production tools of an experiment (naming, declaring outputs, recovery of large campaigns) are a different thing and
 stay where they are; this is for a job that an IRI client describes.
 
+## A Slurm cluster
+
+With the `slurm` backend the service offers one resource (its id is `HEPEP_SLURM_RESOURCE`) in front of a Slurm
+cluster reached by ssh (`hependpoints.slurm_ssh`): one IRI job is one batch job. Settings and caps are
+`HEPEP_SLURM_*` (see `hependpoints.iri.slurm`): by default 5 unfinished jobs at once, 20 in 24 hours, 4 cores and
+8 GB per job, 8 hours at most, a dry run that shows the job file's header, and a stop file.
+
+- ssh never prompts (`BatchMode`): the login must work with a key or a Kerberos ticket, extra options such as a
+  gateway hop go in `HEPEP_SLURM_SSH_OPTIONS`, and the host keys must have been accepted once by hand.
+  `HEPEP_SLURM_CHECK_COMMAND` (for example "is there a valid ticket") is checked at start and regularly; when it
+  fails the resource is `down` and takes no new jobs.
+- The work directory (`HEPEP_SLURM_WORKDIR`) must be on a filesystem all the cluster's nodes mount.
+- The cluster does not see the service's files: the job's directory (at most 100 MB) is carried to it and back over
+  the ssh connection, as on the grid but with no token involved, and files appear when the job has ended.
+- There is no agent mode: on a cluster with shared accounts a job is not separated even from other people's.
+
 ## From a job description to a command
 
 An IRI job names an executable and its arguments; a client that wants a script uploads it and runs `/bin/bash
@@ -159,7 +176,7 @@ Environment variables or lines of a preset (`HEPEP_PRESET`, see the README):
 
 | Variable | Meaning |
 |---|---|
-| `HEPEP_IRI_BACKEND` | `eaf` (default), `local`, `grid`, or several: `eaf,local,grid` |
+| `HEPEP_IRI_BACKEND` | `eaf` (default), `local`, `grid`, `slurm`, or several: `eaf,local,grid,slurm` |
 | `HEPEP_IRI_HOST`, `HEPEP_IRI_PORT` | where to listen (default `127.0.0.1`, `8460`) |
 | `HEPEP_IRI_TOKEN_FILE` | the service's bearer token (default `<state root>/iri/token`, written at the first start) |
 | `HEPEP_IRI_DCACHE_ROOT`, `HEPEP_IRI_DCACHE_XROOTD` | a dCache directory as the second storage resource `dcache-scratch`, and its XRootD address |

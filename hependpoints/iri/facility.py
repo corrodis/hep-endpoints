@@ -19,7 +19,8 @@ from . import auth
 from .config import Settings
 from .resources import Backend, Facility, StorageResource, Unavailable
 
-BACKENDS = {"eaf": "hependpoints.iri.eaf", "local": "hependpoints.iri.local", "grid": "hependpoints.iri.grid"}
+BACKENDS = {"eaf": "hependpoints.iri.eaf", "local": "hependpoints.iri.local", "grid": "hependpoints.iri.grid",
+            "slurm": "hependpoints.iri.slurm"}
 
 
 def load(cfg: Settings) -> list:

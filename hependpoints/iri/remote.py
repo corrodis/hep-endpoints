@@ -68,5 +68,7 @@ def bring_back(endpoint, handle: str, directory: str, log_to: Path) -> None:
         if work.exists():
             with tarfile.open(work) as tar:
                 tar.extractall(directory, filter="data")
-        if (got / "job.log").exists():
-            log_to.write_bytes((got / "job.log").read_bytes())
+        for name in ("job.log", "slurm.out"):       # the job's own log, as the endpoint names it
+            if (got / name).exists():
+                log_to.write_bytes((got / name).read_bytes())
+                break

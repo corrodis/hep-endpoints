@@ -19,7 +19,7 @@ and its check of the bearer token (hependpoints.iri.auth). The IRI code itself u
 
 Settings (environment, or a preset, see hependpoints.site):
 
-  HEPEP_IRI_BACKEND        the backend: eaf (default), local, grid, or several as one facility: eaf,local,grid
+  HEPEP_IRI_BACKEND        the backend: eaf (default), local, grid, slurm, or several as one facility
   HEPEP_IRI_TOKEN_FILE     the service's bearer token (default <state root>/iri/token; see hependpoints.iri.auth)
   HEPEP_IRI_HOST, _PORT    where to listen (default 127.0.0.1, 8460)
   HEPEP_IRI_ROOTS          directories the filesystem calls may touch, ':'-separated (default: the backend's)
