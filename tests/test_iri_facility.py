@@ -116,8 +116,8 @@ def test_in_agent_mode_each_resource_contains_its_jobs_its_own_way(tmp_path, mon
 
 
 def test_backends_from_the_setting(tmp_path, monkeypatch):
-    with pytest.raises(site.SiteConfigError, match="unknown slurm"):
-        load(Settings(backend="local,slurm", state_dir=tmp_path))
+    with pytest.raises(site.SiteConfigError, match="unknown condor"):
+        load(Settings(backend="local,condor", state_dir=tmp_path))
     monkeypatch.setenv("HEPEP_LOCAL_CORES", "1")
     cfg = Settings(backend="local", state_dir=tmp_path / "s")
     fac = assemble(cfg, load(cfg))
