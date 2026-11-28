@@ -9,6 +9,7 @@ Experiment-neutral adapters for running batch jobs on HEP compute endpoints from
 |---|---|---|
 | `slurm_ssh` | `hependpoints.slurm_ssh` | any Slurm cluster reachable with `ssh <host>` (key or Kerberos) |
 | `eaf` | `hependpoints.eaf` | Fermilab EAF: the user's JupyterHub server (CPU, or an A100 MIG slice), driven with a hub token |
+| `local` | `hependpoints.local` | the machine the caller runs on, within a budget of jobs, cores and memory for a shared machine |
 | `jobsub` | `hependpoints.jobsub` | the FNAL grid through jobsub_lite, from a host that has the `jobsub_*` commands |
 
 The package is standard-library only (the EAF terminal needs the optional `websocket-client`, extra `eaf`). It holds
@@ -123,6 +124,14 @@ watcher, or, with `idle_stop="inline"` (`HEPEP_EAF_IDLE_STOP`), by the caller's 
 long-running service). Only a server the endpoint started is stopped; one the user started by hand is used but left
 running. `python -m hependpoints.eaf {server,jobs,stop-idle}` inspects or stops the server (`stop-idle --force`: whoever
 started it).
+
+### `local`
+
+Jobs run as detached processes on this machine (`hependpoints.detached`), optionally contained
+(`hependpoints.apptainer.Containment`). `HEPEP_LOCAL_MAX_JOBS` (2), `HEPEP_LOCAL_CORES` (2, shared; each job pinned
+to its own), `HEPEP_LOCAL_MEM_GB` (half the machine, shared; each job's share as `ulimit -v`),
+`HEPEP_LOCAL_MAX_MINUTES` (1440), `HEPEP_LOCAL_NICE` (10), `HEPEP_LOCAL_WORKDIR`. What does not fit waits in order;
+what exceeds the budget is refused.
 
 ### `jobsub`
 

@@ -2,8 +2,8 @@
 
 A per-user service on localhost that speaks the [IRI Facility API](https://github.com/doe-iri/iri-facility-api-docs),
 v1 at `/api/v1` and v2 at `/api/v2`, and runs the jobs through a hep-endpoints endpoint, so an IRI client runs a job here as it would at a DOE facility.
-It is not a facility service of any site. The one backend today is the EAF; the IRI code uses only the endpoint
-interface, so others can be added.
+It is not a facility service of any site. Backends (`HEPEP_IRI_BACKEND`): `eaf` (the default) and `local` (the
+machine the service runs on); the IRI code uses only the endpoint interface, so others can be added.
 
 ## Calls
 
@@ -59,6 +59,17 @@ server when a job needs it, and stops and removes it `HEPEP_EAF_LINGER_S` (defau
 that gets no server now (no free slice, the named-server place taken) waits as `queued` with the reason, is retried
 each minute, and fails after `HEPEP_EAF_LAUNCH_WAIT_S` (default 1 h).
 
+## Local resources
+
+With `HEPEP_IRI_BACKEND=local` the service offers `local-cpu` (jobs on the machine it runs on) and `local-storage`
+(`HEPEP_IRI_ROOTS`). The machine is shared with interactive users, so jobs run within a budget (`HEPEP_LOCAL_*`,
+see `hependpoints.local`): by default two at a time, with two cores and half the machine's memory between them, at
+`nice 10`, a day at most. Each job is pinned (`taskset`) to the cores it asks for (default 1) and learns their number
+from `HEPEP_CORES`/`OMP_NUM_THREADS`; its memory share (default 2 GB) is its address-space limit. A job that does
+not fit what is free waits as `queued`; one that exceeds the whole budget, or asks for a GPU, is refused. The
+bearer token is a file of the service's own, `HEPEP_IRI_TOKEN_FILE` (default `<state root>/iri/token`), written at
+the first start. In agent mode jobs run contained, with a `/proc` of their own.
+
 ## From a job description to a command
 
 An IRI job names an executable and its arguments; a client that wants a script uploads it and runs `/bin/bash
@@ -81,8 +92,9 @@ States: `new`, `queued`, `active`, `completed`, `failed` (with `exit_code`), `ca
 
 ## Login
 
-Every call except the status group needs the user's EAF hub token as bearer token, the content of
-`HEPEP_EAF_TOKEN_FILE` (mode 600). Localhost on a shared machine is open to all its users; the token is what keeps
+Every call except the status group needs the bearer token: with the EAF backend the user's EAF hub token, the
+content of `HEPEP_EAF_TOKEN_FILE` (mode 600); with the local backend the service's own token file; in agent mode
+the agent token. Localhost on a shared machine is open to all its users; the token is what keeps
 them out.
 
 ## Run it
